@@ -52,15 +52,13 @@ ARG HIP_ARCHITECTURES="gfx1030"
 ARG LLAMA_CPP_COMMIT="3cf03257f219afbe7334045ff7c6a06ac68c627d"
 ARG THEROCK_INDEX="https://rocm.nightlies.amd.com/v2/gfx103X-all/"
 ARG THEROCK_SPEC="rocm[libraries,devel]==7.13.0a20260515"
-ARG JOBS=""
 
-COPY . /src
-WORKDIR /src
+COPY setup.py /tmp/setup.py
 
 # Fetch llama.cpp at the exact commit pinned in setup.py (ggml CPU/MMQ + gguf-py + mtmd)
 RUN python3 - "$LLAMA_CPP_COMMIT" <<'PY'
 import ast, pathlib, sys
-tree = ast.parse(pathlib.Path("/src/setup.py").read_text(encoding="utf-8"))
+tree = ast.parse(pathlib.Path("/tmp/setup.py").read_text(encoding="utf-8"))
 pins = [
     ast.literal_eval(n.value)
     for n in ast.walk(tree)
@@ -83,7 +81,13 @@ RUN --mount=type=cache,id=project-maya-gfx1030-pip,target=/root/.cache/pip \
     python3 -m venv /opt/build-venv \
     && /opt/build-venv/bin/pip install --upgrade pip \
     && /opt/build-venv/bin/pip install cmake ninja \
-    && /opt/build-venv/bin/pip install --index-url "${THEROCK_INDEX}" "${THEROCK_SPEC}" \
+    && ( /opt/build-venv/bin/pip install --index-url "${THEROCK_INDEX}" "${THEROCK_SPEC}" \
+         || { echo "Retrying TheRock wheel install after clearing corrupted pip cache..."; \
+              rm -rf /root/.cache/pip/* /opt/build-venv; \
+              python3 -m venv /opt/build-venv \
+              && /opt/build-venv/bin/pip install --upgrade pip \
+              && /opt/build-venv/bin/pip install cmake ninja \
+              && /opt/build-venv/bin/pip install --index-url "${THEROCK_INDEX}" "${THEROCK_SPEC}"; } ) \
     && if [ -x /opt/build-venv/bin/rocm-sdk ]; then /opt/build-venv/bin/rocm-sdk init; fi
 
 # Resolve TheRock ROCm toolchain paths into /tmp/rocm-env.sh
@@ -156,6 +160,94 @@ print("  HIP_CLANG   =", hip_clang)
 print("  BITCODE_DIR =", bitcode_dir)
 print("  PREFIX_DIRS =", prefix_dirs)
 PY
+
+# Strip ROCm runtime shared libraries & gfx1030 Tensile kernel tables from builder .venv -> /opt/rocm-runtime/lib
+# Placed before COPY . /src so this 1+ GB extraction layer stays cached across all C++/HIP source edits.
+RUN /opt/build-venv/bin/python - <<'PY'
+import os, pathlib, shutil
+
+venv = pathlib.Path("/opt/build-venv")
+site = next(venv.glob("lib/python*/site-packages"))
+dest = pathlib.Path("/opt/rocm-runtime/lib")
+dest.mkdir(parents=True, exist_ok=True)
+
+# Order: libraries & core packages first so real files win over devel cross-package symlinks
+sdk_pkgs = sorted(site.glob("_rocm_sdk_libraries*")) + sorted(site.glob("_rocm_sdk_core*"))
+devel = site / "_rocm_sdk_devel"
+if devel.is_dir():
+    sdk_pkgs.append(devel)
+
+SKIP_TOP_DIRS = {"cmake", "pkgconfig", "python3", "python3.12", "hip", "clang"}
+KEEP_SUBDIRS = {"rocm_sysdeps", "rocblas", "hipblaslt", "rocsolver", "kpack"}
+
+def copy_entry(src: pathlib.Path, dst: pathlib.Path, root_lib: pathlib.Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        return
+    if src.is_symlink():
+        raw_target = os.readlink(src)
+        resolved = src.resolve()
+        if not resolved.exists():
+            return
+        try:
+            resolved.relative_to(root_lib)
+            in_same_lib = not os.path.isabs(raw_target)
+        except ValueError:
+            in_same_lib = False
+        if in_same_lib:
+            os.symlink(raw_target, dst)
+        elif resolved.is_file():
+            shutil.copy2(resolved, dst)
+        elif resolved.is_dir():
+            shutil.copytree(resolved, dst, symlinks=True, dirs_exist_ok=True)
+    elif src.is_file():
+        shutil.copy2(src, dst)
+
+for pkg in sdk_pkgs:
+    lib_dir = pkg / "lib"
+    if not lib_dir.is_dir():
+        continue
+    for item in sorted(lib_dir.iterdir()):
+        name = item.name
+        if name in SKIP_TOP_DIRS or name.endswith((".a", ".la", ".o", ".bc")):
+            continue
+        if item.is_dir() and not item.is_symlink():
+            if name == "llvm":
+                llvm_lib = item / "lib"
+                if llvm_lib.is_dir():
+                    out_llvm_lib = dest / "llvm" / "lib"
+                    out_llvm_lib.mkdir(parents=True, exist_ok=True)
+                    for sub in sorted(llvm_lib.iterdir()):
+                        if sub.is_dir() and not sub.is_symlink():
+                            continue
+                        if ".so" in sub.name:
+                            copy_entry(sub, out_llvm_lib / sub.name, llvm_lib)
+            elif name in KEEP_SUBDIRS or name.startswith("rocm"):
+                target_dir = dest / name
+                for root_s, dirs_s, files_s in os.walk(item):
+                    dirs_s[:] = [d for d in dirs_s if d not in ("cmake", "pkgconfig", "include")]
+                    rel = pathlib.Path(root_s).relative_to(item)
+                    out_dir = target_dir / rel
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    for fn in files_s:
+                        if fn.endswith((".a", ".la", ".o")):
+                            continue
+                        copy_entry(pathlib.Path(root_s) / fn, out_dir / fn, lib_dir)
+        else:
+            if ".so" in name or name.endswith(".kpack"):
+                copy_entry(item, dest / name, lib_dir)
+
+for pat in ("libamdhip64.so*", "libhipblas.so*", "librocblas.so*"):
+    assert list(dest.glob(pat)), f"Missing required runtime library {pat} in {dest}"
+rocblas_lib = dest / "rocblas" / "library"
+assert rocblas_lib.is_dir() and any(rocblas_lib.iterdir()), f"Missing rocBLAS Tensile kernel tables in {rocblas_lib}"
+broken = [p for p in dest.rglob("*.so*") if p.is_symlink() and not p.exists()]
+assert not broken, f"Broken shared library symlinks in {dest}: {broken[:10]}"
+print(f"Collected stripped ROCm runtime libraries into {dest} ({len(list(dest.glob('*.so*')))} top-level .so entries)")
+PY
+
+ARG JOBS=""
+COPY . /src
+WORKDIR /src
 
 # Configure & build Hy4-Flash (maya-hy4) + GLM-5.3 (maya) + Hy4/GLM HIP tests for gfx1030
 RUN --mount=type=cache,id=project-maya-gfx1030-ccache,target=/root/.cache/ccache \
@@ -543,89 +635,6 @@ for t in (
 ):
     shutil.copy2(f"/build-hip/{t}", f"/out/tests/{t}")
 print("Staged all engine, vision, and test binaries to /out/")
-PY
-
-# Strip ROCm runtime shared libraries & gfx1030 Tensile kernel tables from builder .venv -> /opt/rocm-runtime/lib
-RUN /opt/build-venv/bin/python - <<'PY'
-import os, pathlib, shutil
-
-venv = pathlib.Path("/opt/build-venv")
-site = next(venv.glob("lib/python*/site-packages"))
-dest = pathlib.Path("/opt/rocm-runtime/lib")
-dest.mkdir(parents=True, exist_ok=True)
-
-# Order: libraries & core packages first so real files win over devel cross-package symlinks
-sdk_pkgs = sorted(site.glob("_rocm_sdk_libraries*")) + sorted(site.glob("_rocm_sdk_core*"))
-devel = site / "_rocm_sdk_devel"
-if devel.is_dir():
-    sdk_pkgs.append(devel)
-
-SKIP_TOP_DIRS = {"cmake", "pkgconfig", "python3", "python3.12", "hip", "clang"}
-KEEP_SUBDIRS = {"rocm_sysdeps", "rocblas", "hipblaslt", "rocsolver", "kpack"}
-
-def copy_entry(src: pathlib.Path, dst: pathlib.Path, root_lib: pathlib.Path) -> None:
-    if dst.exists() or dst.is_symlink():
-        return
-    if src.is_symlink():
-        raw_target = os.readlink(src)
-        resolved = src.resolve()
-        if not resolved.exists():
-            return
-        try:
-            resolved.relative_to(root_lib)
-            in_same_lib = not os.path.isabs(raw_target)
-        except ValueError:
-            in_same_lib = False
-        if in_same_lib:
-            os.symlink(raw_target, dst)
-        elif resolved.is_file():
-            shutil.copy2(resolved, dst)
-        elif resolved.is_dir():
-            shutil.copytree(resolved, dst, symlinks=True, dirs_exist_ok=True)
-    elif src.is_file():
-        shutil.copy2(src, dst)
-
-for pkg in sdk_pkgs:
-    lib_dir = pkg / "lib"
-    if not lib_dir.is_dir():
-        continue
-    for item in sorted(lib_dir.iterdir()):
-        name = item.name
-        if name in SKIP_TOP_DIRS or name.endswith((".a", ".la", ".o", ".bc")):
-            continue
-        if item.is_dir() and not item.is_symlink():
-            if name == "llvm":
-                llvm_lib = item / "lib"
-                if llvm_lib.is_dir():
-                    out_llvm_lib = dest / "llvm" / "lib"
-                    out_llvm_lib.mkdir(parents=True, exist_ok=True)
-                    for sub in sorted(llvm_lib.iterdir()):
-                        if sub.is_dir() and not sub.is_symlink():
-                            continue
-                        if ".so" in sub.name:
-                            copy_entry(sub, out_llvm_lib / sub.name, llvm_lib)
-            elif name in KEEP_SUBDIRS or name.startswith("rocm"):
-                target_dir = dest / name
-                for root_s, dirs_s, files_s in os.walk(item):
-                    dirs_s[:] = [d for d in dirs_s if d not in ("cmake", "pkgconfig", "include")]
-                    rel = pathlib.Path(root_s).relative_to(item)
-                    out_dir = target_dir / rel
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    for fn in files_s:
-                        if fn.endswith((".a", ".la", ".o")):
-                            continue
-                        copy_entry(pathlib.Path(root_s) / fn, out_dir / fn, lib_dir)
-        else:
-            if ".so" in name or name.endswith(".kpack"):
-                copy_entry(item, dest / name, lib_dir)
-
-for pat in ("libamdhip64.so*", "libhipblas.so*", "librocblas.so*"):
-    assert list(dest.glob(pat)), f"Missing required runtime library {pat} in {dest}"
-rocblas_lib = dest / "rocblas" / "library"
-assert rocblas_lib.is_dir() and any(rocblas_lib.iterdir()), f"Missing rocBLAS Tensile kernel tables in {rocblas_lib}"
-broken = [p for p in dest.rglob("*.so*") if p.is_symlink() and not p.exists()]
-assert not broken, f"Broken shared library symlinks in {dest}: {broken[:10]}"
-print(f"Collected stripped ROCm runtime libraries into {dest} ({len(list(dest.glob('*.so*')))} top-level .so entries)")
 PY
 
 

@@ -142,6 +142,7 @@ bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint
 /// split probabilities, in another order), so never a token window's.  false: not taken (another GPU, H not a
 /// multiple of 16, no keys) - attention then.  attn_wmma_on: whether this device takes it.
 bool attn_wmma_on();
+bool attn_fdot2_64h_on();
 bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring,
                     const int* keys, int ldk, const int* nk, float scale, const float* sinks, float* out,
                     cudaStream_t s, bool q8 = false);

@@ -1194,6 +1194,152 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
         }
     }
 }
+
+// ---- IQ4_XS Haswell/AVX2 register-packed rows (form v=4): unpacks all 8 chunk scales in one AVX2 vector (no stack
+// store/fence), loads pairs of 16-byte chunks in one 32-byte load, keeps one int32 accumulator per token (preventing
+// YMM register spills at NT=3..4 on 16-YMM AVX2 CPUs), and fuses gate + up at NT=1 so y[0] is read once from L1.
+IQ_AVX2 inline __m256i iq4xs_scales_vec(const uint8_t* blk) {
+    uint16_t sh;
+    std::memcpy(&sh, blk + 2, 2);
+    const uint32_t sl = u32(blk + 4);
+    const __m256i nl = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_set1_epi32((int) sl), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
+        _mm256_set1_epi32(15));
+    const __m256i nh = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_set1_epi32((int) sh), _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)),
+        _mm256_set1_epi32(3));
+    const __m256i ls = _mm256_sub_epi32(_mm256_or_si256(nl, _mm256_slli_epi32(nh, 4)), _mm256_set1_epi32(32));
+    return _mm256_or_si256(_mm256_and_si256(ls, _mm256_set1_epi32(0xFFFF)), _mm256_slli_epi32(ls, 16));
+}
+
+template <int NT>
+IQ_AVX2 void iq4xs_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out,
+                             int r0, int r1) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+    const __m256i k0f = _mm256_set1_epi8(0x0F), sh4 = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq4_xs);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        if (b + 2 < nbt) _mm_prefetch((const char*) (blk + 2 * BB), _MM_HINT_T0);
+        const __m256i scv = iq4xs_scales_vec(blk);
+        __m256i sumi[NT];
+        for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 8 + 32 * p));
+            const __m256i x0 = _mm256_permute4x64_epi64(x, 0x44);
+            const __m256i x1 = _mm256_permute4x64_epi64(x, 0xEE);
+            const __m256i v0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(x0, sh4), k0f));
+            const __m256i v1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(x1, sh4), k0f));
+            const __m256i a0 = _mm256_abs_epi8(v0), a1 = _mm256_abs_epi8(v1);
+            const __m256i cv0 = _mm256_permutevar8x32_epi32(scv, _mm256_set1_epi32(2 * p));
+            const __m256i cv1 = _mm256_permutevar8x32_epi32(scv, _mm256_set1_epi32(2 * p + 1));
+            for (int t = 0; t < NT; ++t) {
+                const int8_t* q8 = y[t][i].qs + 64 * p;
+                const __m256i d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), v0)), cv0);
+                const __m256i d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), v1)), cv1);
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(d0, d1));
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+IQ_AVX2 void iq4xs_gu_avx2_1(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const block_q8_K* y0,
+                             float* go0, float* uo0, int r0, int r1) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+    const __m256i k0f = _mm256_set1_epi8(0x0F), sh4 = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    const uint8_t* bg = gate + (size_t) r0 * rb;
+    const uint8_t* bu = up + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq4_xs);
+    __m256 accg = _mm256_setzero_ps(), accu = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, bg += BB, bu += BB) {
+        if (b + 2 < nbt) {
+            _mm_prefetch((const char*) (bg + 2 * BB), _MM_HINT_T0);
+            _mm_prefetch((const char*) (bu + 2 * BB), _MM_HINT_T0);
+        }
+        const __m256i scg = iq4xs_scales_vec(bg);
+        const __m256i scu = iq4xs_scales_vec(bu);
+        __m256i sumg = _mm256_setzero_si256(), sumu = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const int8_t* q8 = y0[i].qs + 64 * p;
+            const __m256i q0 = _mm256_loadu_si256((const __m256i*) q8);
+            const __m256i q1 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
+            const __m256i id0 = _mm256_set1_epi32(2 * p), id1 = _mm256_set1_epi32(2 * p + 1);
+            {
+                const __m256i xg = _mm256_loadu_si256((const __m256i*) (bg + 8 + 32 * p));
+                const __m256i xg0 = _mm256_permute4x64_epi64(xg, 0x44), xg1 = _mm256_permute4x64_epi64(xg, 0xEE);
+                const __m256i vg0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xg0, sh4), k0f));
+                const __m256i vg1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xg1, sh4), k0f));
+                const __m256i dg0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vg0), _mm256_sign_epi8(q0, vg0)),
+                                                      _mm256_permutevar8x32_epi32(scg, id0));
+                const __m256i dg1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vg1), _mm256_sign_epi8(q1, vg1)),
+                                                      _mm256_permutevar8x32_epi32(scg, id1));
+                sumg = _mm256_add_epi32(sumg, _mm256_add_epi32(dg0, dg1));
+            }
+            {
+                const __m256i xu = _mm256_loadu_si256((const __m256i*) (bu + 8 + 32 * p));
+                const __m256i xu0 = _mm256_permute4x64_epi64(xu, 0x44), xu1 = _mm256_permute4x64_epi64(xu, 0xEE);
+                const __m256i vu0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xu0, sh4), k0f));
+                const __m256i vu1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xu1, sh4), k0f));
+                const __m256i du0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vu0), _mm256_sign_epi8(q0, vu0)),
+                                                      _mm256_permutevar8x32_epi32(scu, id0));
+                const __m256i du1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(vu1), _mm256_sign_epi8(q1, vu1)),
+                                                      _mm256_permutevar8x32_epi32(scu, id1));
+                sumu = _mm256_add_epi32(sumu, _mm256_add_epi32(du0, du1));
+            }
+        }
+        const float dy = y0[i].d;
+        const float dxg = h2f((uint16_t) (bg[0] | (bg[1] << 8)));
+        const float dxu = h2f((uint16_t) (bu[0] | (bu[1] << 8)));
+        accg = _mm256_fmadd_ps(_mm256_set1_ps(dxg * dy), _mm256_cvtepi32_ps(sumg), accg);
+        accu = _mm256_fmadd_ps(_mm256_set1_ps(dxu * dy), _mm256_cvtepi32_ps(sumu), accu);
+        if (++i == nb) {
+            go0[r] = hsum_ggml(accg);
+            uo0[r] = hsum_ggml(accu);
+            accg = _mm256_setzero_ps();
+            accu = _mm256_setzero_ps();
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+void iq4xs_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const block_q8_K* y[4];
+        float* o[4];
+        const int c = nt - t0 < 4 ? nt - t0 : 4;
+        for (int t = 0; t < c; ++t) {
+            y[t] = (const block_q8_K*) act[t0 + t];
+            o[t] = out[t0 + t];
+        }
+        switch (c) {
+            case 1: iq4xs_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq4xs_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq4xs_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
+            default: iq4xs_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
+        }
+    }
+}
 #endif  // IQ_X86
 
 // out[t][r - r0] for the rows of `type` (an own type only)
@@ -1214,7 +1360,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
         return iq_rows_n<18>(w, rb, n, act, nt, out, r0, r1);
     }
     if (type == GGML_TYPE_IQ3_S) return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
-    if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ4_XS) {
+        if (g_iq4v == 4) return iq4xs_rows_n(w, rb, n, act, nt, out, r0, r1);
+        return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_M) return x512_rows<29>(w, rb, n, act, nt, out, r0, r1);
@@ -1371,7 +1520,7 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
         put_scale(t, &w[o], d);
     }
     auto rows_w = [&]() -> const uint8_t* { return big ? big->next((size_t) rows) : w.data(); };
-    std::vector<float> x((size_t) n), y((size_t) rows * nt);
+    std::vector<float> x((size_t) n), y((size_t) rows * std::max(2, nt));
     std::vector<const void*> ap((size_t) nt);
     std::vector<float*> yp((size_t) nt);
     for (int k = 0; k < nt; ++k) {
@@ -1403,6 +1552,8 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
             if (variant == 0) {
                 kc::native_gu_rows_split(nf, w1, w2, ap.data(), nt, yp.data(), 0, rows,
                                          std::numeric_limits<float>::infinity());
+            } else if (type == GGML_TYPE_IQ4_XS && g_iq4v == 4 && nt == 1) {
+                iq4xs_gu_avx2_1(w1, w2, rb, n / QK_K, (const block_q8_K*) ap[0], yp[0], yp[0] + rows, 0, rows);
             } else {
                 own_rows(type, w1, rb, n, ap.data(), nt, yp.data(), 0, rows);
                 own_rows(type, w2, rb, n, ap.data(), nt, yp.data(), 0, rows);
@@ -1496,20 +1647,52 @@ void q4x_pick() {
 // native lane's rows and taken when clearly faster (10 %, as the other types) - a call of several tokens too where
 // faster at 4 tokens, else the native lane's multi-token rows.  DS4_IQ4V=0: never (the native lane's rows, as
 // before); no_timing (DS4_IQ_OWN=1): the widest form that gives ggml-cpu's bits
+bool iq4xs_gu_check() {
+    ggml_cpu_init();
+    const ggml_type t = GGML_TYPE_IQ4_XS;
+    const int n = 1536, rows = 13;
+    const size_t rb = ggml_row_size(t, n), bb = ggml_type_size(t), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
+    uint64_t st = 0x517CC1B727220A95ull;
+    auto next = [&st] {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        return st;
+    };
+    std::vector<uint8_t> wg(rb * rows), wu(rb * rows), a(ab);
+    for (auto& b : wg) b = (uint8_t) next();
+    for (auto& b : wu) b = (uint8_t) next();
+    for (size_t o = 0; o < wg.size(); o += bb) {
+        put_scale(t, &wg[o], ggml_fp32_to_fp16(0.002f + 0.001f * (float) (next() % 16)));
+        put_scale(t, &wu[o], ggml_fp32_to_fp16(0.002f + 0.001f * (float) (next() % 16)));
+    }
+    std::vector<float> x((size_t) n), gg((size_t) rows), gu((size_t) rows), rg((size_t) rows), ru((size_t) rows);
+    for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
+    ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), a.data(), n);
+    const auto dot = ggml_get_type_traits_cpu(t)->vec_dot;
+    iq4xs_gu_avx2_1(wg.data(), wu.data(), rb, n / QK_K, (const block_q8_K*) a.data(), gg.data(), gu.data(), 0, rows);
+    for (int r = 0; r < rows; ++r) {
+        dot(n, &rg[(size_t) r], 0, wg.data() + (size_t) r * rb, 0, a.data(), 0, 1);
+        dot(n, &ru[(size_t) r], 0, wu.data() + (size_t) r * rb, 0, a.data(), 0, 1);
+    }
+    return std::memcmp(gg.data(), rg.data(), gg.size() * sizeof(float)) == 0 &&
+           std::memcmp(gu.data(), ru.data(), gu.size() * sizeof(float)) == 0;
+}
+
 bool own_iq4(int type, bool no_timing) {
     const char* e = std::getenv("DS4_IQ4V");
     if (e != nullptr && std::atoi(e) == 0) return false;
-    bool vok[4] = {false, isa().avx2, isa().avx2 && isa().vnni256 && kc::iq3v::vnni_form(), isa().z512};
-    for (int v = 1; v <= 3; ++v)
+    bool vok[5] = {false, isa().avx2, isa().avx2 && isa().vnni256 && kc::iq3v::vnni_form(), isa().z512, isa().avx2};
+    for (int v = 1; v <= 4; ++v)
         if (vok[v]) {
             g_iq4v = v;
             g_iq4v_multi = true;
-            vok[v] = own_check(type);
+            vok[v] = own_check(type) && (v != 4 || iq4xs_gu_check());
             g_iq4v = 0;
             g_iq4v_multi = false;
         }
     if (no_timing) {
-        for (int v = 3; v >= 1; --v)
+        for (int v : {3, 2, 4, 1})
             if (vok[v]) {
                 g_iq4v = v;
                 g_iq4v_multi = true;
@@ -1518,20 +1701,20 @@ bool own_iq4(int type, bool no_timing) {
         return false;
     }
     TvBuf big(type, (size_t) 64 << 20);   // (the weights streamed from RAM, as the lane's are)
-    double tn = 1e30, tvs[4] = {1e30, 1e30, 1e30, 1e30};
+    double tn = 1e30, tvs[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
     for (int it = 0; it < 5; ++it) {
         tn = std::min(tn, time_variant(type, 0, 1, &big));
-        for (int v = 1; v <= 3; ++v)
+        for (int v = 1; v <= 4; ++v)
             if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, 1, &big));
     }
     int best = 0;
     double tv = 1e30;
     std::string vrep;
-    for (int v = 1; v <= 3; ++v) {
+    for (int v = 1; v <= 4; ++v) {
         if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
         vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
     }
-    const bool take = best > 0 && tv < 0.9 * tn;
+    const bool take = best > 0 && tv < 0.93 * tn;
     if (take) {
         g_iq4v = best;
         double tn4 = 1e30, tv4 = 1e30;
@@ -1539,7 +1722,16 @@ bool own_iq4(int type, bool no_timing) {
             tn4 = std::min(tn4, time_variant(type, 0, 4, &big));
             tv4 = std::min(tv4, time_variant(type, 2 + best, 4, &big));
         }
-        g_iq4v_multi = tv4 < 0.9 * tn4;
+        g_iq4v_multi = tv4 < 0.95 * tn4;
+        if (!g_iq4v_multi && best != 4 && vok[4]) {
+            double tv4_4 = 1e30;
+            for (int it = 0; it < 3; ++it) tv4_4 = std::min(tv4_4, time_variant(type, 2 + 4, 4, &big));
+            if (tv4_4 < 0.95 * tn4) {
+                g_iq4v = best = 4;
+                tv4 = tv4_4;
+                g_iq4v_multi = true;
+            }
+        }
         vrep += " | 4 tokens: native " + std::to_string((int) tn4) + " us, v" + std::to_string(best) + " " +
                 std::to_string((int) tv4) + " us";
     }
@@ -1927,8 +2119,15 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             go[(size_t) t] = buf.data() + (size_t) t * nr;
             uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
         }
-        own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
-        own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+#if defined(IQ_X86)
+        if (f.tg == GGML_TYPE_IQ4_XS && g_iq4v == 4 && nt == 1) {
+            iq4xs_gu_avx2_1(gate, up, f.gu_row, f.n_embd / QK_K, (const block_q8_K*) act[0], go[0], uo[0], r0, r1);
+        } else
+#endif
+        {
+            own_rows(f.tg, gate, f.gu_row, f.n_embd, act, nt, go.data(), r0, r1);
+            own_rows(f.tg, up, f.gu_row, f.n_embd, act, nt, uo.data(), r0, r1);
+        }
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < nr; ++r) {
                 float g = go[(size_t) t][r], u = uo[(size_t) t][r];

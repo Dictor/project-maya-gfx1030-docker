@@ -68,6 +68,40 @@ int main() {
                                                             1.0, 0.0, 18, greedy_res);
         CHECK(!tight.ok);
     }
+    // 3-GPU balanced pipeline layer split (16 GB PCIe x4 head GPU0 + two 32 GB PCIe x16 trunk GPUs 1 & 2)
+    {
+        const int nL = 42, nExp = 512;
+        std::vector<double> dense_b(nL, 0.28), exp_b(nL, 0.00389), cost(nL, 1.0);
+        std::vector<bool> is_dense(nL, false);
+        is_dense[0] = true;
+        dense_b[0] = 0.40;
+        exp_b[0] = 0.0;
+        for (int il = 1; il < nL; ++il) {
+            if (il % 4 != 0) cost[(size_t) il] += 0.8;   // indexed layer cost
+            if (il == 1 || il == 11 || il == 21 || il == 31) cost[(size_t) il] += 0.3;
+        }
+        // Greedy 3-GPU placement had GPU0:0-3 (310), GPU1:4-21 (310), GPU2:22-41 (310) -> 41 * 310 = 12,710 experts
+        const int64_t greedy_res = 41LL * 310;
+        const double stage_b0 = 128.0 * 0.00389;   // ~0.498 GB staging buffer reclaimed when GPU0 is 100% resident
+        hy4::BalancedSplit3 bs3 = hy4::balanced_3gpu_pipe_split(
+            dense_b, exp_b, cost, is_dense, nExp,
+            /*free0=*/4.90, /*free1=*/27.80, /*free2=*/29.80, stage_b0,
+            /*cap=*/1.0, /*head_cost0=*/1.0, /*greedy_s0=*/4, /*greedy_s1=*/22, greedy_res,
+            /*stream_w=*/1.2, /*head_stream_mul=*/3.0);
+        CHECK(bs3.ok);
+        CHECK(bs3.s0 == 3 && bs3.n0 == 512);   // GPU0 keeps layers 0-2 at 100% VRAM residency (zero x4 streaming)
+        CHECK(bs3.s1 >= 21 && bs3.s1 <= 23);
+        const int64_t tot_res = (int64_t) (bs3.s0 - 1) * bs3.n0 + (int64_t) (bs3.s1 - bs3.s0) * bs3.n1 +
+                                (int64_t) (nL - bs3.s1) * bs3.n2;
+        CHECK(tot_res >= greedy_res);   // Reclaimed stage_b0 + per-GPU fill yields >= greedy VRAM experts!
+        // Under-provisioned trunk VRAM that cannot retain >= 98% of greedy_res is safely rejected
+        hy4::BalancedSplit3 bs3_tight = hy4::balanced_3gpu_pipe_split(
+            dense_b, exp_b, cost, is_dense, nExp,
+            /*free0=*/4.60, /*free1=*/26.80, /*free2=*/26.80, stage_b0,
+            /*cap=*/1.0, /*head_cost0=*/1.0, /*greedy_s0=*/4, /*greedy_s1=*/22, greedy_res,
+            /*stream_w=*/1.2, /*head_stream_mul=*/3.0);
+        CHECK(!bs3_tight.ok);
+    }
     std::puts("hy4_pipe_plan_test: ok");
     return 0;
 }

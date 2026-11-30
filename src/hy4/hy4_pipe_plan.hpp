@@ -131,4 +131,124 @@ inline BalancedSplit balanced_pipe_split(const std::vector<double>& dense_b, con
     return best;
 }
 
+/// 3-GPU balanced layer split for pipelined prompt prefill + decode when head_gpu == 0 (e.g. smaller/x4 head GPU + two
+/// larger x16 trunk GPUs): Stage 0 = GPU 0 [0, s0) + GPU 1 [s0, s1) + Head on GPU 0, Stage 1 = GPU 2 [s1, n_layer).
+/// Evaluates keeping GPU 0's MoE layers at 100% VRAM residency (n0 = max_n, reclaiming stage_bytes0 when max_n == n_expert
+/// since GPU 0 then holds zero partial layers and never streams over a slower PCIe slot) as well as partial n0,
+/// while filling GPU 1 and GPU 2 to their own per-GPU capacities n1 and n2 and preserving >= 98% of greedy VRAM experts.
+struct BalancedSplit3 {
+    bool ok = false;
+    int s0 = 0;   // first layer index on GPU 1
+    int s1 = 0;   // first layer index on GPU 2
+    int n0 = 0;
+    int n1 = 0;
+    int n2 = 0;
+};
+inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_b, const std::vector<double>& exp_b,
+                                               const std::vector<double>& cost, const std::vector<bool>& is_dense,
+                                               int n_expert, double free0, double free1, double free2,
+                                               double stage_bytes0, double cap, double head_cost0,
+                                               int greedy_s0, int greedy_s1, int64_t greedy_res,
+                                               double stream_w = 1.2, double head_stream_mul = 1.0) {
+    BalancedSplit3 best;
+    const int nL = (int) dense_b.size();
+    if (nL < 3 || n_expert <= 0 || greedy_s0 <= 0 || greedy_s1 <= greedy_s0 || greedy_s1 >= nL) return best;
+    const int max_n = std::min(n_expert, (int) std::floor(std::max(0.0, std::min(1.0, cap)) * n_expert));
+    auto fit_side = [&](int a, int b, double fb, int& out_n, int64_t& out_res, int& out_moe) -> bool {
+        double dsum = 0.0, esum = 0.0;
+        int n_moe = 0;
+        for (int i = a; i < b; ++i) {
+            dsum += dense_b[(size_t) i];
+            if (!is_dense[(size_t) i]) {
+                esum += exp_b[(size_t) i];
+                ++n_moe;
+            }
+        }
+        out_moe = n_moe;
+        if (dsum > fb) return false;
+        if (n_moe == 0 || esum <= 0.0) {
+            out_n = 0;
+            out_res = 0;
+            return true;
+        }
+        const int n = std::min(max_n, (int) std::floor((fb - dsum) / esum));
+        if (n < 0) return false;
+        out_n = n;
+        out_res = (int64_t) n_moe * n;
+        return true;
+    };
+    auto fit_full = [&](int a, int b, double fb, int& out_n, int64_t& out_res, int& out_moe) -> bool {
+        double need = 0.0;
+        int n_moe = 0;
+        for (int i = a; i < b; ++i) {
+            need += dense_b[(size_t) i];
+            if (!is_dense[(size_t) i]) {
+                need += (double) max_n * exp_b[(size_t) i];
+                ++n_moe;
+            }
+        }
+        out_moe = n_moe;
+        if (need > fb) return false;
+        out_n = n_moe > 0 ? max_n : 0;
+        out_res = (int64_t) n_moe * max_n;
+        return true;
+    };
+    auto span_cost = [&](int a, int b, double hc, int n_res, double smul) {
+        double c = hc;
+        const double sf = (stream_w > 0.0 && n_expert > 0)
+                              ? (stream_w * smul * ((double) std::max(0, n_expert - n_res) / (double) n_expert))
+                              : 0.0;
+        for (int i = a; i < b; ++i) {
+            c += cost[(size_t) i];
+            if (!is_dense[(size_t) i]) c += sf;
+        }
+        return c;
+    };
+    int total_moe = 0;
+    for (int i = 0; i < nL; ++i)
+        if (!is_dense[(size_t) i]) ++total_moe;
+    const double greedy_n = total_moe > 0 ? (double) greedy_res / (double) total_moe : 0.0;
+    const int def_gn = (int) std::floor(greedy_n);
+    const int min_side_n = greedy_n > 0.0 ? (int) std::floor(0.85 * greedy_n) : 0;
+    const double greedy_stage0 = span_cost(0, greedy_s0, head_cost0, def_gn, head_stream_mul) +
+                                 span_cost(greedy_s0, greedy_s1, 0.0, def_gn, 1.0);
+    const double greedy_stage1 = span_cost(greedy_s1, nL, 0.0, def_gn, 1.0);
+    double best_max = std::max(greedy_stage0, greedy_stage1);
+    int64_t best_res = greedy_res;
+    const int64_t min_res = (int64_t) std::floor(0.98 * (double) greedy_res);
+
+    for (int full0 = 1; full0 >= 0; --full0) {
+        const double fb0 = free0 + (full0 && max_n == n_expert ? std::max(0.0, stage_bytes0) : 0.0);
+        for (int s0 = 1; s0 < nL - 1; ++s0) {
+            int n0 = 0, m0 = 0;
+            int64_t r0 = 0;
+            if (full0 ? !fit_full(0, s0, fb0, n0, r0, m0) : !fit_side(0, s0, fb0, n0, r0, m0)) continue;
+            if (!full0 && greedy_n > 0.0 && m0 > 0 && n0 < min_side_n) continue;
+            for (int s1 = s0 + 1; s1 < nL; ++s1) {
+                int n1 = 0, n2 = 0, m1 = 0, m2 = 0;
+                int64_t r1 = 0, r2 = 0;
+                if (!fit_side(s0, s1, free1, n1, r1, m1) || !fit_side(s1, nL, free2, n2, r2, m2)) continue;
+                if (greedy_n > 0.0 && ((m1 > 0 && n1 < min_side_n) || (m2 > 0 && n2 < min_side_n))) continue;
+                const int64_t tot_res = r0 + r1 + r2;
+                if (tot_res < min_res) continue;
+                const double c0 = span_cost(0, s0, head_cost0, n0, head_stream_mul) +
+                                  span_cost(s0, s1, 0.0, n1, 1.0);
+                const double c1 = span_cost(s1, nL, 0.0, n2, 1.0);
+                const double mx = std::max(c0, c1);
+                if (mx < best_max - 1e-6 || (std::fabs(mx - best_max) <= 1e-6 && tot_res > best_res)) {
+                    best.ok = true;
+                    best.s0 = s0;
+                    best.s1 = s1;
+                    best.n0 = n0;
+                    best.n1 = n1;
+                    best.n2 = n2;
+                    best_max = mx;
+                    best_res = tot_res;
+                }
+            }
+        }
+    }
+    return best;
+}
+
 }  // namespace hy4

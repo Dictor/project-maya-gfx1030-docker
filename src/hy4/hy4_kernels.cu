@@ -963,6 +963,7 @@ __global__ void __launch_bounds__(32 * HB) attn_fdot2_kernel(
     const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blockIdx.y * HB + w;
     const int n = nk[t], k0 = c * kc, k1 = min(n, k0 + kc);
+    if (k0 >= n) return;
     uint32_t qh2[9];
     float q_scale = scale;
     if (h < H) {
@@ -1091,7 +1092,7 @@ __global__ void __launch_bounds__(32 * HB) attn_fdot2_kernel(
 // KV tile once for all 64 heads (cutting global KV traffic 8x vs 8-head tiles) and write normalized out directly.
 constexpr int kTile64 = 16;
 template <bool Q8>
-__global__ void __launch_bounds__(512, 1) attn_fdot2_64h_kernel(
+__global__ void __launch_bounds__(512, 2) attn_fdot2_64h_kernel(
         const float* __restrict__ q, int H, const void* __restrict__ cache_v, int ring,
         const int* __restrict__ keys, int ldk, const int* __restrict__ lo, const int* __restrict__ nk,
         float scale, const float* __restrict__ sinks, float* __restrict__ out, int rb) {
@@ -3649,7 +3650,7 @@ bool attn_fdot2_enabled() {
         signed char expected = 0;
         if (known[dev].compare_exchange_strong(expected, (signed char) v, std::memory_order_relaxed) && on) {
             std::fprintf(stderr,
-                         "hy4: CUDA%d (%s): prompt MLA attention v_dot2_f32_f16 on (HY4_ATTN_FDOT2=1; HY4_ATTN_FDOT2=0 for F32)\n",
+                         "hy4: CUDA%d (%s): MLA attention v_dot2_f32_f16 on (HY4_ATTN_FDOT2=1; HY4_ATTN_FDOT2=0 for F32)\n",
                          dev, got_prop ? prop.gcnArchName : "unknown");
         }
     }
@@ -3658,7 +3659,24 @@ bool attn_fdot2_enabled() {
     return false;
 #endif
 }
+bool attn_fdot2_decode_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("HY4_ATTN_FDOT2_DECODE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
 }  // namespace
+bool attn_fdot2_64h_on() {
+    static const bool old = std::getenv("HY4_ATTN_OLD") != nullptr;
+    static const bool use_64h = [] {
+        const char* e = std::getenv("HY4_ATTN_64H");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    static const bool splitk_force = std::getenv("HY4_ATTN_SPLITK") != nullptr;
+    static const bool hb_set = std::getenv("HY4_ATTN_HB") != nullptr;
+    return use_64h && !old && !splitk_force && !hb_set && attn_fdot2_enabled();
+}
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
                float* out, cudaStream_t s, bool q8, Q8Out q8o) {
@@ -3675,13 +3693,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
     // (8 heads a block - NVIDIA, or HY4_ATTN_HB=8 on AMD: attn2_kernel, attn_kernel's sums in fewer loads; HY4_ATTN_OLD:
     //  attn_kernel, as before.  16 / 32 - AMD: attn_kernel or attn_fdot2_kernel over that many heads.)
     static const bool old = std::getenv("HY4_ATTN_OLD") != nullptr;
-    static const bool use_64h = [] {
-        const char* e = std::getenv("HY4_ATTN_64H");
-        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
-    }();
-    static const bool splitk_force = std::getenv("HY4_ATTN_SPLITK") != nullptr;
-    static const bool hb_set = std::getenv("HY4_ATTN_HB") != nullptr;
-    if (use_64h && !old && !splitk_force && !hb_set && q8o.q == nullptr && T >= 64 && attn_fdot2_enabled()) {
+    if (q8o.q == nullptr && T >= 64 && attn_fdot2_64h_on()) {
         const dim3 grid64((unsigned) ((H + 63) / 64), (unsigned) T);
         if (q8) attn_fdot2_64h_kernel<true><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, rb);
         else attn_fdot2_64h_kernel<false><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, 0);
@@ -3689,7 +3701,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         return;
     }
     const dim3 grid((unsigned) nchunk, (unsigned) ((H + hb - 1) / hb), (unsigned) T);
-    if (T > kMaxWin && (hb == 32 || hb == 16) && attn_fdot2_enabled()) {
+    if ((hb == 32 || hb == 16) && attn_fdot2_enabled() && (T > kMaxWin || attn_fdot2_decode_enabled())) {
         if (hb == 32) {
             if (q8) attn_fdot2_kernel<true, 32><<<grid, 1024, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
             else attn_fdot2_kernel<false, 32><<<grid, 1024, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, 0);

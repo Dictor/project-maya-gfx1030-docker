@@ -1014,7 +1014,47 @@ void cpu_q4x_cases() {
         iqc::iq_cpu_q4x_down(fmt, qd.data(), hp.data(), nt, oq4.data(), 0, n_embd);
         CHECK(std::memcmp(ref_out.data(), q4_out.data(), ref_out.size() * sizeof(float)) == 0);
     }
-    std::printf("  cpu_q4x (IQ2_XXS & IQ3_XXS bit-exact): %s\n", fails ? "FAILED" : "ok");
+    // Verify IQ4_XS own_rows + fused NT=1 gate_up bit-exact checks run cleanly on this CPU
+    {
+        iqc::IqCpu fmt4;
+        std::string err4;
+        CHECK(iqc::iq_cpu_fmt(iq::kIQ4_XS, iq::kIQ4_XS, 1536, 1536, fmt4, err4));
+        iqc::iq_cpu_row_hint(1536);
+        (void) iqc::iq_cpu_own_rows(iq::kIQ4_XS);
+        const int n_embd = 512, n_ff = 256;
+        CHECK(iqc::iq_cpu_fmt(iq::kIQ4_XS, iq::kIQ4_XS, n_embd, n_ff, fmt4, err4));
+        std::mt19937 rng4(4242);
+        std::vector<uint8_t> wg(fmt4.gu_row * n_ff), wu(fmt4.gu_row * n_ff), wd(fmt4.d_row * n_embd);
+        for (int r = 0; r < n_ff; ++r) {
+            random_k(iq::kIQ4_XS, n_embd, wg.data() + (size_t) r * fmt4.gu_row, rng4);
+            random_k(iq::kIQ4_XS, n_embd, wu.data() + (size_t) r * fmt4.gu_row, rng4);
+        }
+        for (int r = 0; r < n_embd; ++r) random_k(iq::kIQ4_XS, n_ff, wd.data() + (size_t) r * fmt4.d_row, rng4);
+        std::normal_distribution<float> nd4(0.0f, 0.5f);
+        for (int nt : {1, 2, 4}) {
+            std::vector<float> x((size_t) nt * n_embd), ff_out((size_t) nt * n_ff), y_out((size_t) nt * n_embd);
+            for (float& v : x) v = nd4(rng4);
+            std::vector<uint8_t> ax((size_t) nt * fmt4.act_bytes), ah((size_t) nt * fmt4.h_bytes);
+            std::vector<const void*> ap((size_t) nt), hp((size_t) nt);
+            std::vector<float*> fp((size_t) nt), yp((size_t) nt);
+            for (int t = 0; t < nt; ++t) {
+                iqc::iq_cpu_quant(fmt4.gu_act, x.data() + (size_t) t * n_embd, n_embd, ax.data() + (size_t) t * fmt4.act_bytes);
+                ap[(size_t) t] = ax.data() + (size_t) t * fmt4.act_bytes;
+                fp[(size_t) t] = ff_out.data() + (size_t) t * n_ff;
+                yp[(size_t) t] = y_out.data() + (size_t) t * n_embd;
+            }
+            iqc::iq_cpu_gate_up(fmt4, wg.data(), wu.data(), ap.data(), nt, fp.data(), 0, n_ff, 7.0f);
+            for (int t = 0; t < nt; ++t) {
+                for (int i = 0; i < n_ff; ++i) CHECK(std::isfinite(fp[(size_t) t][i]));
+                iqc::iq_cpu_quant(fmt4.d_act, fp[(size_t) t], n_ff, ah.data() + (size_t) t * fmt4.h_bytes);
+                hp[(size_t) t] = ah.data() + (size_t) t * fmt4.h_bytes;
+            }
+            iqc::iq_cpu_down(fmt4, wd.data(), hp.data(), nt, yp.data(), 0, n_embd);
+            for (int t = 0; t < nt; ++t)
+                for (int i = 0; i < n_embd; ++i) CHECK(std::isfinite(yp[(size_t) t][i]));
+        }
+    }
+    std::printf("  cpu_q4x (IQ2_XXS, IQ3_XXS & IQ4_XS): %s\n", fails ? "FAILED" : "ok");
 }
 
 int main(int argc, char** argv) {

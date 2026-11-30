@@ -9652,7 +9652,7 @@ struct Model::Impl {
     struct Pp {
         bool on = false, eg_two = false, host_hop = false;
         unsigned said = 0;               // (the serial loop's reasons already noted on stderr, a bit each - pp_note)
-        int g0 = -1, g1 = -1;            // (the stages' GPUs: indexes into G)
+        int g0_head = -1, g0 = -1, g1 = -1; // (stage 0 first GPU [=head_gpu], stage 0 tail GPU, stage 1 GPU)
         size_t split = 0;                // (L[split]: stage 1's first layer)
         float* hx = nullptr;             // (the head GPU's copy of stage 1's final state, [Tc][hc][E])
         float* hop_fwd[2] = {nullptr, nullptr};
@@ -9690,38 +9690,39 @@ struct Model::Impl {
         if (std::atoi(env) == 0) return off("HY4_PP=" + std::string(env));
         if (tp > 1) return off("tensor parallel");
         if (Tc <= W) return off("no prompt chunks (--chunk at the token window)");
-        int a = -1, b = -1;
-        size_t split = 0;
-        bool order = true;
-        for (size_t i = 0; i < L.size(); ++i) {
-            const int gi = L[i].gpu;
-            if (i == 0) a = gi;
-            else if (b < 0 && gi != a) b = gi, split = i;
-            else if (b >= 0 && gi != b) order = false;
-        }
-        if (a < 0 || b < 0) return off("the layers on one GPU");
-        if (!order) return off("not two layer GPUs, the first one's layers a prefix of the trunk, the rest the second's");
-        if (head_gpu != a) return off("the head not on the first stage's GPU");
+        if (L.empty()) return off("no layers");
+        const int g_first = L.front().gpu;
+        const int b = L.back().gpu;
+        if (g_first < 0 || b < 0 || g_first == b) return off("the layers on one GPU");
+        size_t split = L.size();
+        while (split > 0 && L[split - 1].gpu == b) --split;
+        if (split == 0 || split >= L.size()) return off("the layers on one GPU");
+        bool disjoint = true;
+        for (size_t i = 0; i < split; ++i)
+            if (L[i].gpu == b) disjoint = false;
+        if (!disjoint) return off("stage 1 GPU also appears in stage 0 layers");
+        const int a = L[split - 1].gpu;
+        if (head_gpu != g_first) return off("the head not on the first stage's GPU");
         if (spill()) return off("KV spill");
         if (prof || dump || inject || eg_dump) return off("HY4_PROF / HY4_DUMP / HY4_INJECT / HY4_EG_DUMP");
         if (df.on) return off("the DFly2 drafter");
-        if (G.size() > 2) return off("more than two GPUs");
-        if (vis) return off("a vision tower is loaded");
-        // (HY4_PP: when peer/driver copy works, PP copies G[a].x <-> G[b].x directly; when xfer is kXHost, PP uses
-        //  double-buffered pinned host hop buffers hop_fwd[2] / hop_back[2] without stalling either GPU stream)
+        if (vis && !vis_lent) return off("a vision tower with non-lent VRAM");
+        // (HY4_PP: when peer/driver copy works, PP copies G[a].x -> G[b].x and G[b].x -> G[head_gpu].hx directly;
+        //  when either hop is kXHost, PP uses double-buffered pinned host hop buffers hop_fwd[2] / hop_back[2])
         {
             const size_t n = G.size();
             pp.host_hop = (xfer.empty() || xfer[(size_t) a * n + (size_t) b] == kXHost ||
-                           xfer[(size_t) b * n + (size_t) a] == kXHost);
+                           xfer[(size_t) b * n + (size_t) head_gpu] == kXHost);
         }
         Gpu& ga = G[(size_t) a];
         Gpu& gb = G[(size_t) b];
+        Gpu& hg = G[(size_t) head_gpu];
         const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc;
         pp.hx_b = (size_t) Tc * hc * E * sizeof(float);
         // hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement),
         // keeping HY4_PP_KEEP_MB (256 MB default) free
         {
-            CK(cudaSetDevice(ga.dev));
+            CK(cudaSetDevice(hg.dev));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
             const char* km = std::getenv("HY4_PP_KEEP_MB");
@@ -9729,13 +9730,13 @@ struct Model::Impl {
             char why[200];
             if (fr < pp.hx_b + keep) {
                 std::snprintf(why, sizeof why, "GPU %d: %.0f MB free, hx needs %.0f MB and %.0f MB kept free - "
-                              "HY4_PP_KEEP_MB", ga.dev, fr / 1048576.0, pp.hx_b / 1048576.0, keep / 1048576.0);
+                              "HY4_PP_KEEP_MB", hg.dev, fr / 1048576.0, pp.hx_b / 1048576.0, keep / 1048576.0);
                 return off(why);
             }
             void* p = nullptr;
             if (cudaMalloc(&p, pp.hx_b) != cudaSuccess) {
                 (void) cudaGetLastError();
-                std::snprintf(why, sizeof why, "GPU %d: hx's %.0f MB not allocated", ga.dev, pp.hx_b / 1048576.0);
+                std::snprintf(why, sizeof why, "GPU %d: hx's %.0f MB not allocated", hg.dev, pp.hx_b / 1048576.0);
                 return off(why);
             }
             pp.hx = (float*) p;
@@ -9790,21 +9791,25 @@ struct Model::Impl {
         for (int j = 0; j < 2; ++j) {
             CK(cudaSetDevice(ga.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_s0[j], cudaEventDisableTiming));
+            CK(cudaSetDevice(hg.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
             CK(cudaSetDevice(gb.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_copied[j], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
         }
-        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        CK(cudaSetDevice(hg.dev));
+        pp.g0_head = g_first;
         pp.g0 = a;
         pp.g1 = b;
         pp.split = split;
         pp.on = true;
+        std::string s0_gpus = "GPU " + std::to_string(G[(size_t) g_first].dev);
+        if (a != g_first) s0_gpus += "+" + std::to_string(ga.dev);
         char buf[440];
-        std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = GPU %d layers %d-%d + head, stage 1 = GPU %d layers %d-%d, "
-                      "hx %.0f MB own allocation, host stage-1 buffers %.0f MB, %s)", ga.dev, L[0].il, L[split - 1].il,
-                      gb.dev, L[split].il, L.back().il, pp.hx_b / 1048576.0, pp.host_b / 1048576.0,
-                      pp.host_hop ? "host-staged hop" : "P2P");
+        std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = %s layers %d-%d + head on GPU %d, stage 1 = GPU %d layers %d-%d, "
+                      "hx %.0f MB own allocation, host stage-1 buffers %.0f MB, %s)", s0_gpus.c_str(), L[0].il,
+                      L[split - 1].il, hg.dev, gb.dev, L[split].il, L.back().il, pp.hx_b / 1048576.0,
+                      pp.host_b / 1048576.0, pp.host_hop ? "host-staged hop" : "P2P");
         info.push_back(buf);
         return true;
     }
@@ -9929,26 +9934,35 @@ struct Model::Impl {
     // (HY4_PP: stage s's layers of chunk k, on its GPU's stream - window_run()'s layer loop for them, the entry hop
     //  the caller's)
     bool pp_layers(int s, int k, std::string& err) {
-        const int T = pp.cT[(size_t) k];
+        const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
         const int64_t p0 = pp.cp0[(size_t) k];
-        Gpu& gp = G[(size_t) (s ? pp.g1 : pp.g0)];
+        int cur = s ? pp.g1 : pp.g0_head;
         sh[s].eg_slot = pp.eg_two ? (k & 1) : 0;
         const size_t a = s ? pp.split : 0, b = s ? L.size() : pp.split;
         for (size_t i = a; i < b; ++i) {
             Layer& l = L[i];
+            if (l.gpu != cur) {
+                Gpu& gp_next = G[(size_t) l.gpu];
+                CK(cudaSetDevice(gp_next.dev));
+                if (!hand_off(cur, l.gpu, gp_next.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) return false;
+                CK(cudaMemcpyAsync(gp_next.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp_next.s));
+                cur = l.gpu;
+            }
+            Gpu& gp = G[(size_t) cur];
             if (l.eg >= 0 && !engram(l, gp, T, err)) return false;   // (its lookups done: win_begin waited for them)
             if (!attention(l, gp, T, p0, err)) return false;
             if (!ffn(l, gp, T, err)) return false;
         }
         return true;
     }
-    // (HY4_PP) thread B: stage 1 of each chunk - G[a].x's copy (its stream after stage 0's), the layers, the final
-    // state into hx (after the head of the chunk before read it)
+    // (HY4_PP) thread B: stage 1 of each chunk - G[pp.g0].x's copy (its stream after stage 0's), the layers, the final
+    // state into hx on head_gpu (after the head of the chunk before read it)
     bool pp_chunk1(int k, std::string& err) {
         if (!pp_wait(pp.ready, k)) return false;
         const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& gb = G[(size_t) pp.g1];
+        Gpu& hg = G[(size_t) head_gpu];
         CK(cudaSetDevice(gb.dev));
         CK(cudaMemcpyAsync(gb.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
         if (pp.host_hop) {
@@ -9973,7 +9987,7 @@ struct Model::Impl {
                 if (!pp_wait(pp.headq, k - 1)) return false;
                 CK(cudaStreamWaitEvent(gb.s, pp.ev_head[(k - 1) & 1], 0));
             }
-            CK(cudaMemcpyPeerAsync(pp.hx, ga.dev, gb.x, gb.dev, sizeof(float) * T * hc * E, gb.s));
+            CK(cudaMemcpyPeerAsync(pp.hx, hg.dev, gb.x, gb.dev, sizeof(float) * T * hc * E, gb.s));
         }
         CK(cudaEventRecord(pp.ev_out[k & 1], gb.s));
         pp_post(pp.out, k);
@@ -10062,6 +10076,7 @@ struct Model::Impl {
             ++pp.job;
         }
         pp.cv.notify_all();
+        Gpu& g0h = G[(size_t) pp.g0_head];
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& hg = G[(size_t) head_gpu];
         auto stage0 = [&](int k) -> bool {
@@ -10076,9 +10091,10 @@ struct Model::Impl {
                 CK(cudaSetDevice(ga.dev));
                 CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
             }
-            CK(cudaMemcpyAsync(ga.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, ga.s));
-            CK(cudaMemcpyAsync(ga.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, ga.s));
-            k::expand_streams(ga.cur, T, g.hc, E, ga.x, ga.s);
+            CK(cudaSetDevice(g0h.dev));
+            CK(cudaMemcpyAsync(g0h.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
+            CK(cudaMemcpyAsync(g0h.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
+            k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
             if (!pp_layers(0, k, err)) return false;
             CK(cudaSetDevice(ga.dev));
             if (pp.host_hop) {
@@ -10149,7 +10165,8 @@ struct Model::Impl {
             if (!ok && !pp.err.empty()) err = pp.err;
         }
         if (!ok) {
-            for (int gi : {pp.g0, pp.g1}) {
+            for (int gi : {pp.g0_head, pp.g0, pp.g1}) {
+                if (gi < 0) continue;
                 Gpu& gq = G[(size_t) gi];
                 cudaSetDevice(gq.dev);
                 cudaStreamSynchronize(gq.s);

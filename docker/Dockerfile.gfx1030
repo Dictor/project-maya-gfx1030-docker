@@ -1,0 +1,822 @@
+# syntax=docker/dockerfile:1
+#
+# Project Maya - AMD RDNA2 (gfx1030: Dual Radeon PRO W6800 32GB + RX 6950 XT 16GB) Multi-Stage Docker Image
+# Focused on Hy4-Flash (TP=2 + CPU-lane + Head/MTP, NVMe/RAM) on Unraid / Linux x86-64 AVX2-only hosts
+# (e.g. Intel Xeon E5-2666 v3 Haswell, ~100 GiB RAM, THP [always]), while keeping upstream v1.1.84 GLM-5.3 intact.
+#
+# Stage 1 (builder): ubuntu:24.04 + AMD TheRock ROCm 7 wheels (.venv) -> compiles:
+#   - build-hip/maya                (GLM-5.3 HIP engine, upstream v1.1.84, gfx1030, MAYA_PORTABLE=ON)
+#   - build-hip/maya-hy4            (Hy4-Flash HIP engine, RDNA2 optimized, gfx1030, MAYA_PORTABLE=ON)
+#   - build-vision/bin/maya-vision  (HIP gfx1030 + CPU portable AVX2 vision encoder)
+#   - build-vision-cpu/bin/maya-vision (CPU-only portable AVX2 vision encoder, zero ROCm deps)
+#   - Hy4 & GLM HIP/CPU test binaries -> /opt/maya/tests/
+#   Verifies Haswell AVX2 host portability (zmm == 0 in vision, ggml-cpu, core/engine/kernels/prefill,
+#   and non-dispatched TUs) plus gfx1030 AMDGPU offload ISA & spill_vgpr_count == 0 on DS4/Hy4 kernels.
+#
+# Stage 2 (runner): minimal ubuntu:24.04 + stripped /opt/rocm/lib runtime libs + runtime .venv +
+#   pre-stamped build-hip/MAYA-BUILD.json & build-vision/MAYA-BUILD.json (never recompiles).
+#   Verifies ldd resolves 100% of shared libraries and runs offline Hy4 unit/ISA tests.
+
+# ==============================================================================
+# Stage 1: Builder (TheRock ROCm 7 wheels + Clang HIP compiler)
+# ==============================================================================
+FROM ubuntu:24.04 AS builder
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    CCACHE_DIR=/root/.cache/ccache \
+    CCACHE_MAXSIZE=30G \
+    CCACHE_COMPILERCHECK=content
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        binutils \
+        build-essential \
+        ca-certificates \
+        ccache \
+        curl \
+        git \
+        libatomic1 \
+        libgomp1 \
+        libnuma1 \
+        ninja-build \
+        python3 \
+        python3-pip \
+        python3-venv \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG HIP_ARCHITECTURES="gfx1030"
+ARG LLAMA_CPP_COMMIT="3cf03257f219afbe7334045ff7c6a06ac68c627d"
+ARG THEROCK_INDEX="https://rocm.nightlies.amd.com/v2/gfx103X-all/"
+ARG THEROCK_SPEC="rocm[libraries,devel]==7.13.0a20260515"
+ARG JOBS=""
+
+COPY . /src
+WORKDIR /src
+
+# Fetch llama.cpp at the exact commit pinned in setup.py (ggml CPU/MMQ + gguf-py + mtmd)
+RUN python3 - "$LLAMA_CPP_COMMIT" <<'PY'
+import ast, pathlib, sys
+tree = ast.parse(pathlib.Path("/src/setup.py").read_text(encoding="utf-8"))
+pins = [
+    ast.literal_eval(n.value)
+    for n in ast.walk(tree)
+    if isinstance(n, ast.Assign)
+    and any(isinstance(t, ast.Name) and t.id == "LLAMA_CPP_COMMIT" for t in n.targets)
+]
+assert len(pins) == 1, f"expected single LLAMA_CPP_COMMIT in setup.py, got {pins}"
+want = sys.argv[1] or pins[0]
+assert want == pins[0], f"LLAMA_CPP_COMMIT arg ({want}) != setup.py ({pins[0]})"
+print(f"Verified pinned llama.cpp commit: {want}")
+PY
+RUN curl -fsSL --retry 5 -o /tmp/llama.zip \
+        "https://github.com/ggml-org/llama.cpp/archive/${LLAMA_CPP_COMMIT}.zip" \
+    && unzip -q /tmp/llama.zip -d /tmp \
+    && mv "/tmp/llama.cpp-${LLAMA_CPP_COMMIT}" /llama.cpp \
+    && rm -f /tmp/llama.zip
+
+# Install CMake, Ninja, and lightweight AMD TheRock ROCm 7 gfx103X wheels into builder .venv
+RUN --mount=type=cache,id=project-maya-gfx1030-pip,target=/root/.cache/pip \
+    python3 -m venv /opt/build-venv \
+    && /opt/build-venv/bin/pip install --upgrade pip \
+    && /opt/build-venv/bin/pip install cmake ninja \
+    && /opt/build-venv/bin/pip install --index-url "${THEROCK_INDEX}" "${THEROCK_SPEC}" \
+    && if [ -x /opt/build-venv/bin/rocm-sdk ]; then /opt/build-venv/bin/rocm-sdk init; fi
+
+# Resolve TheRock ROCm toolchain paths into /tmp/rocm-env.sh
+RUN /opt/build-venv/bin/python - <<'PY'
+import os, pathlib, shlex, subprocess
+
+venv = pathlib.Path("/opt/build-venv")
+site = next(venv.glob("lib/python*/site-packages"))
+sdk_bin = venv / "bin" / "rocm-sdk"
+
+rocm_root = None
+if sdk_bin.is_file():
+    r = subprocess.run([str(sdk_bin), "path", "--root"], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip():
+        cand = pathlib.Path(r.stdout.strip().splitlines()[-1].strip())
+        if cand.is_dir():
+            rocm_root = cand
+if rocm_root is None:
+    rocm_root = site / "_rocm_sdk_devel"
+assert rocm_root.is_dir(), f"TheRock ROCm root not found at {rocm_root}"
+
+clang_cands = [
+    rocm_root / "llvm" / "bin" / "clang++",
+    rocm_root / "lib" / "llvm" / "bin" / "clang++",
+]
+hip_clang = next((p for p in clang_cands if p.is_file()), None)
+assert hip_clang is not None, f"ROCm clang++ not found under {rocm_root}"
+llvm_bin = hip_clang.parent
+
+bitcode_cands = [
+    rocm_root / "lib" / "llvm" / "amdgcn" / "bitcode",
+    rocm_root / "llvm" / "amdgcn" / "bitcode",
+    rocm_root / "amdgcn" / "bitcode",
+]
+bitcode_dir = next((p for p in bitcode_cands if p.is_dir()), None)
+assert bitcode_dir is not None, f"ROCm device bitcode dir not found under {rocm_root}"
+
+sdk_dirs = [rocm_root]
+for p in sorted(site.glob("_rocm_sdk*")):
+    if p.is_dir() and p != rocm_root:
+        sdk_dirs.append(p)
+
+prefix_dirs = ";".join(str(p) for p in sdk_dirs)
+lib_dirs = []
+for d in sdk_dirs:
+    for sub in ("lib", "lib/rocm_sysdeps/lib", "lib/llvm/lib"):
+        q = d / sub
+        if q.is_dir():
+            lib_dirs.append(str(q))
+
+lines = [
+    f"export ROCM_ROOT={shlex.quote(str(rocm_root))}",
+    f"export ROCM_PATH={shlex.quote(str(rocm_root))}",
+    f"export HIP_PATH={shlex.quote(str(rocm_root))}",
+    f"export HIP_CLANG={shlex.quote(str(hip_clang))}",
+    f"export LLVM_BIN={shlex.quote(str(llvm_bin))}",
+    f"export BITCODE_DIR={shlex.quote(str(bitcode_dir))}",
+    f"export PREFIX_DIRS={shlex.quote(prefix_dirs)}",
+    f"export ROCM_LIB_DIRS={shlex.quote(':'.join(lib_dirs))}",
+    "export HIP_PLATFORM=amd",
+    "export HIP_COMPILER=clang",
+    "export HIP_RUNTIME=rocclr",
+    'export PATH="${ROCM_ROOT}/bin:${LLVM_BIN}:${PATH}"',
+    'export LD_LIBRARY_PATH="${ROCM_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+]
+pathlib.Path("/tmp/rocm-env.sh").write_text("\n".join(lines) + "\n", encoding="utf-8")
+print("Resolved TheRock ROCm toolchain:")
+print("  ROCM_ROOT   =", rocm_root)
+print("  HIP_CLANG   =", hip_clang)
+print("  BITCODE_DIR =", bitcode_dir)
+print("  PREFIX_DIRS =", prefix_dirs)
+PY
+
+# Configure & build Hy4-Flash (maya-hy4) + GLM-5.3 (maya) + Hy4/GLM HIP tests for gfx1030
+RUN --mount=type=cache,id=project-maya-gfx1030-ccache,target=/root/.cache/ccache \
+    set -euo pipefail; \
+    . /tmp/rocm-env.sh; \
+    /opt/build-venv/bin/cmake -S /src -B /build-hip -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DMAYA_BACKEND=hip \
+        -DMAYA_ENABLE_HIP=ON \
+        -DMAYA_ENABLE_CUDA=OFF \
+        "-DMAYA_HIP_ARCHS=${HIP_ARCHITECTURES}" \
+        "-DCMAKE_HIP_ARCHITECTURES=${HIP_ARCHITECTURES}" \
+        -DMAYA_PREFILL_MMQ=ON \
+        -DMAYA_NATIVE_EXPERTS=ON \
+        -DMAYA_PORTABLE=ON \
+        -DMAYA_BUILD_TESTS=ON \
+        -DMAYA_GGML_DIR=/llama.cpp \
+        "-DCMAKE_HIP_COMPILER=${HIP_CLANG}" \
+        "-DCMAKE_HIP_COMPILER_ROCM_ROOT=${ROCM_ROOT}" \
+        "-DCMAKE_PREFIX_PATH=${PREFIX_DIRS}" \
+        "-DCMAKE_HIP_FLAGS=--rocm-path=${ROCM_ROOT} --rocm-device-lib-path=${BITCODE_DIR}" \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    jobs="${JOBS:-$(( $(nproc) / 2 ))}"; [ "$jobs" -ge 1 ] || jobs=1; \
+    ccache --zero-stats >/dev/null || true; \
+    if ! /opt/build-venv/bin/cmake --build /build-hip --target \
+        maya \
+        maya-hy4 \
+        glm_model_test \
+        hy4_plan_test \
+        hy4_engram_ram_test \
+        hy4_pipe_plan_test \
+        hy4_kernels_test \
+        hy4_experts_test \
+        -j "$jobs" > /tmp/build-hip.log 2>&1; then \
+        grep -E -C4 "FAILED:|: error:|fatal error:|undefined" /tmp/build-hip.log | head -n 120 || true; \
+        echo "=== LAST 80 LINES ==="; \
+        tail -n 80 /tmp/build-hip.log; \
+        exit 1; \
+    fi; \
+    grep -E '^\[[0-9]+/[0-9]+\]' /tmp/build-hip.log | tail -n 20 || true; \
+    ccache --show-stats || true
+
+# Patch llama.cpp for GLM/Qwen vision and build BOTH portable AVX2 CPU and HIP gfx1030 maya-vision
+RUN --mount=type=cache,id=project-maya-gfx1030-ccache,target=/root/.cache/ccache \
+    set -euo pipefail; \
+    . /tmp/rocm-env.sh; \
+    /opt/build-venv/bin/python /src/tools/vision/glm5next_patch.py /llama.cpp; \
+    jobs="${JOBS:-$(( $(nproc) / 2 ))}"; [ "$jobs" -ge 1 ] || jobs=1; \
+    /opt/build-venv/bin/cmake -S /src/tools/vision -B /build-vision-cpu -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_DIR=/llama.cpp \
+        -DMAYA_VISION_CUDA=OFF \
+        -DMAYA_VISION_HIP=OFF \
+        -DMAYA_PORTABLE=ON \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    /opt/build-venv/bin/cmake --build /build-vision-cpu --target maya-vision -j "$jobs"; \
+    /opt/build-venv/bin/cmake -S /src/tools/vision -B /build-vision -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_DIR=/llama.cpp \
+        -DMAYA_VISION_CUDA=OFF \
+        -DMAYA_VISION_HIP=ON \
+        "-DMAYA_VISION_HIP_TARGETS=${HIP_ARCHITECTURES}" \
+        "-DAMDGPU_TARGETS=${HIP_ARCHITECTURES}" \
+        "-DCMAKE_HIP_ARCHITECTURES=${HIP_ARCHITECTURES}" \
+        -DMAYA_PORTABLE=ON \
+        -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+        "-DCMAKE_HIP_COMPILER=${HIP_CLANG}" \
+        "-DCMAKE_HIP_COMPILER_ROCM_ROOT=${ROCM_ROOT}" \
+        "-DCMAKE_PREFIX_PATH=${PREFIX_DIRS}" \
+        "-DCMAKE_HIP_FLAGS=--rocm-path=${ROCM_ROOT} --rocm-device-lib-path=${BITCODE_DIR}" \
+        -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+        -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    /opt/build-venv/bin/cmake --build /build-vision --target maya-vision -j "$jobs"
+
+# Build-time verification:
+#   1. CMakeCache CPU portability flags (MAYA_PORTABLE=ON, GGML_NATIVE=OFF, GGML_AVX2=ON, no AVX-512/VNNI/AMX)
+#   2. Host ISA objdump check (Haswell AVX2-only: zmm == 0 in vision binaries, ggml-cpu, core/engine/kernels/prefill,
+#      every non-CPUID-dispatched TU of maya_kernels_cpu, and maya-hy4)
+#   3. AMDGPU gfx1030 offload bundle, RDNA2 ISA & zero-spill check on Hy4 / DS4 kernels (clang-offload-bundler + llvm-objdump + llvm-readobj)
+#   4. Stage compiled binaries and build reports into /out/
+RUN /opt/build-venv/bin/python - <<'PY'
+import os, pathlib, re, shutil, struct, subprocess, tempfile
+
+for sub in ("bin", "vision", "vision-cpu", "tests"):
+    (pathlib.Path("/out") / sub).mkdir(parents=True, exist_ok=True)
+
+# 1. Verify CMakeCache portability flags across engine and both vision builds
+cpu_report_lines = []
+for name, cache_path in (
+    ("engine", pathlib.Path("/build-hip/CMakeCache.txt")),
+    ("vision-hip", pathlib.Path("/build-vision/CMakeCache.txt")),
+    ("vision-cpu", pathlib.Path("/build-vision-cpu/CMakeCache.txt")),
+):
+    seen = {}
+    for line in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if re.match(r"^(MAYA_PORTABLE|GGML_NATIVE|GGML_AVX[A-Z0-9_]*|GGML_FMA|GGML_F16C|GGML_BMI2|GGML_AMX_[A-Z0-9_]*):", line):
+            cpu_report_lines.append(f"[{name}] {line}")
+            k, _, v = line.partition("=")
+            seen[k.split(":")[0]] = v.strip().upper()
+    bad = []
+    for k, want in (("MAYA_PORTABLE", "ON"), ("GGML_NATIVE", "OFF"), ("GGML_AVX2", "ON")):
+        if seen.get(k) != want:
+            bad.append(f"{name}: {k}={seen.get(k, '(unset)')}, want {want}")
+    for k, v in sorted(seen.items()):
+        if k.startswith(("GGML_AVX512", "GGML_AVX_VNNI", "GGML_AMX_")) and v != "OFF":
+            bad.append(f"{name}: {k}={v}, want OFF")
+    assert not bad, "CMake portability check failed:\n" + "\n".join(bad)
+
+pathlib.Path("/out/cpu-flags.txt").write_text("\n".join(cpu_report_lines) + "\n", encoding="utf-8")
+hip_archs = re.search(
+    r"^CMAKE_HIP_ARCHITECTURES:[A-Z]*=(.*)$",
+    pathlib.Path("/build-hip/CMakeCache.txt").read_text(encoding="utf-8", errors="replace"),
+    re.M,
+)
+assert hip_archs and "gfx1030" in hip_archs.group(1), f"Missing gfx1030 in CMAKE_HIP_ARCHITECTURES: {hip_archs}"
+pathlib.Path("/out/hip-architectures.txt").write_text(hip_archs.group(1).strip() + "\n", encoding="utf-8")
+
+# 2. Host objdump zmm verification (Haswell Xeon E5-2666 v3 AVX2-only safety)
+def count_zmm(path: pathlib.Path) -> int:
+    r = subprocess.run(["objdump", "-d", str(path)], capture_output=True, text=True, check=True)
+    return sum(1 for ln in r.stdout.splitlines() if re.search(r"\bzmm\d+\b", ln))
+
+def check_symbol_scoped_zmm(path: pathlib.Path, allowed_sym_re: str) -> list[str]:
+    r = subprocess.run(["objdump", "-d", str(path)], capture_output=True, text=True, check=True)
+    cur_sym = "<unknown>"
+    bad = []
+    for ln in r.stdout.splitlines():
+        m = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", ln)
+        if m:
+            cur_sym = m.group(1)
+            continue
+        if re.search(r"\bzmm\d+\b", ln) and not re.search(allowed_sym_re, cur_sym, re.I):
+            bad.append(f"{path.name}: unexpected zmm in symbol {cur_sym}")
+            if len(bad) >= 20:
+                break
+    return sorted(set(bad))
+
+host_lines = []
+for label, bin_path in (
+    ("maya-vision (HIP+CPU)", pathlib.Path("/build-vision/bin/maya-vision")),
+    ("maya-vision-cpu", pathlib.Path("/build-vision-cpu/bin/maya-vision")),
+):
+    n = count_zmm(bin_path)
+    host_lines.append(f"{label}: zmm={n}")
+    assert n == 0, f"FAIL: {label} contains {n} AVX-512 zmm instructions (unsafe for Haswell Xeon)"
+
+zero_zmm_targets = [
+    pathlib.Path("/build-hip/ggml/src/libggml-cpu.a"),
+    pathlib.Path("/build-hip/ggml/src/libggml-base.a"),
+    pathlib.Path("/build-hip/libmaya_core.a"),
+    pathlib.Path("/build-hip/libmaya_engine.a"),
+    pathlib.Path("/build-hip/libmaya_kernels.a"),
+    pathlib.Path("/build-hip/libmaya_prefill.a"),
+    pathlib.Path("/build-hip/libmaya_spec.a"),
+    pathlib.Path("/build-hip/libmaya_mmq.a"),
+    pathlib.Path("/build-hip/CMakeFiles/maya.dir/src/program/generate.cpp.o"),
+]
+for p in zero_zmm_targets:
+    assert p.is_file(), f"Expected build artifact missing: {p}"
+    n = count_zmm(p)
+    host_lines.append(f"{p.name}: zmm={n}")
+    assert n == 0, f"FAIL: {p} contains {n} AVX-512 zmm instructions (unsafe for Haswell Xeon)"
+
+allowed_avx512_objs = {"expert.cpp.o", "iq_avx512.cpp.o", "iq_avx512_one.cpp.o", "kq_avx512.cpp.o"}
+symbol_scoped_cpu_objs = {
+    "exl3_cpu.cpp.o": r"avx512|512|vnni|bfly",
+    "iq2v_rows.cpp.o": r"avx512|512|vnni|prepz|rowsz|prepzs|rowszs",
+    "iq3v_rows.cpp.o": r"avx512|512|vnni|lookup4|Z3|prepz3|fold|rows3z|rows4z|rowsqz",
+}
+cpu_objs = sorted(pathlib.Path("/build-hip/CMakeFiles/maya_kernels_cpu.dir").rglob("*.o"))
+assert cpu_objs, "No object files found under maya_kernels_cpu.dir"
+for obj in cpu_objs:
+    if obj.name in allowed_avx512_objs:
+        n = count_zmm(obj)
+        host_lines.append(f"maya_kernels_cpu/{obj.name} (CPUID-guarded AVX-512 TU): zmm={n}")
+    elif obj.name in symbol_scoped_cpu_objs:
+        bad = check_symbol_scoped_zmm(obj, symbol_scoped_cpu_objs[obj.name])
+        assert not bad, f"FAIL: unguarded zmm in {obj.name}:\n" + "\n".join(bad)
+        host_lines.append(f"maya_kernels_cpu/{obj.name}: symbol-scoped AVX-512 only (ok)")
+    else:
+        n = count_zmm(obj)
+        host_lines.append(f"maya_kernels_cpu/{obj.name}: zmm={n}")
+        assert n == 0, f"FAIL: non-AVX512 TU {obj} contains {n} zmm instructions"
+
+for label, bin_path in (
+    ("maya", pathlib.Path("/build-hip/maya")),
+    ("maya-hy4", pathlib.Path("/build-hip/maya-hy4")),
+):
+    r_bin = subprocess.run(["objdump", "-d", str(bin_path)], capture_output=True, text=True, check=True)
+    cur_sym = ""
+    for ln in r_bin.stdout.splitlines():
+        m = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", ln)
+        if m:
+            cur_sym = m.group(1)
+            continue
+        if re.search(r"\bzmm\d+\b", ln) and (cur_sym == "main" or cur_sym.startswith("ggml_")):
+            raise AssertionError(f"FAIL: linked {bin_path} has zmm in {cur_sym}")
+    host_lines.append(f"{label} (linked binary): main and all ggml_* symbols zmm=0 (ok)")
+
+hy4_objs = sorted(pathlib.Path("/build-hip/CMakeFiles/maya-hy4.dir").rglob("*.o"))
+assert hy4_objs, "No object files found under maya-hy4.dir"
+for obj in hy4_objs:
+    if obj.name == "ds4_iq_cpu.cpp.o":
+        bad = check_symbol_scoped_zmm(obj, r"avx512|512|iqx|signs4|sign_bytes|fold|scales4|step_scales|lookup|iq1m|tab4|tab8")
+        assert not bad, "FAIL: unguarded zmm in maya-hy4/ds4_iq_cpu.cpp.o:\n" + "\n".join(bad)
+        host_lines.append(f"maya-hy4/{obj.name}: symbol-scoped AVX-512 only (ok)")
+    elif obj.name == "ds4_gguf_cpu.cpp.o":
+        bad = check_symbol_scoped_zmm(obj, r"avx512|512|mx_avx512")
+        assert not bad, "FAIL: unguarded zmm in maya-hy4/ds4_gguf_cpu.cpp.o:\n" + "\n".join(bad)
+        host_lines.append(f"maya-hy4/{obj.name}: symbol-scoped AVX-512 only (ok)")
+    else:
+        n = count_zmm(obj)
+        host_lines.append(f"maya-hy4/{obj.name}: zmm={n}")
+        assert n == 0, f"FAIL: non-AVX512 TU {obj} contains {n} zmm instructions"
+
+# Resolve ROCm lib dirs so HIP-linked CPU tests (hy4_experts_test --cpu-q4x) and LLVM offload tools find libs
+site = next(pathlib.Path("/opt/build-venv").glob("lib/python*/site-packages"))
+rocm_root = site / "_rocm_sdk_devel"
+lib_dirs = []
+for d in [rocm_root] + sorted(site.glob("_rocm_sdk*")):
+    for sub in ("lib", "lib/rocm_sysdeps/lib", "lib/llvm/lib", "llvm/lib"):
+        q = d / sub
+        if q.is_dir() and str(q) not in lib_dirs:
+            lib_dirs.append(str(q))
+os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([os.environ["LD_LIBRARY_PATH"]] if os.environ.get("LD_LIBRARY_PATH") else []))
+
+# CPU offline Hy4 tests (run right inside builder)
+for test_name, test_args in (
+    ("hy4_plan_test", []),
+    ("hy4_engram_ram_test", []),
+    ("hy4_pipe_plan_test", []),
+    ("hy4_experts_test", ["--cpu-q4x"]),
+):
+    tp = pathlib.Path("/build-hip") / test_name
+    nz = count_zmm(tp)
+    if test_name in ("hy4_plan_test", "hy4_engram_ram_test", "hy4_pipe_plan_test"):
+        assert nz == 0, f"FAIL: {test_name} contains {nz} zmm instructions"
+    subprocess.run([str(tp), *test_args], check=True)
+    host_lines.append(f"{test_name} {' '.join(test_args)}: zmm={nz}, passed (ok)")
+
+pathlib.Path("/out/host-isa-check.txt").write_text("\n".join(host_lines) + "\n", encoding="utf-8")
+print("=== Host ISA Portability Check PASSED ===")
+print("\n".join(host_lines))
+
+# 3. Verify AMDGPU gfx1030 offload code objects, RDNA2 ISA & zero VGPR spill check on Hy4 / DS4 kernels
+
+llvm_bin = next(
+    (p for p in (rocm_root / "llvm" / "bin", rocm_root / "lib" / "llvm" / "bin") if (p / "clang-offload-bundler").is_file()),
+    None,
+)
+assert llvm_bin is not None, f"Missing LLVM offload tools under {rocm_root}"
+bundler = llvm_bin / "clang-offload-bundler"
+llvm_objdump = llvm_bin / "llvm-objdump"
+llvm_readobj = llvm_bin / "llvm-readobj"
+
+def extract_gfx1030_hsaco(obj: pathlib.Path, tmpd: str) -> tuple[str, pathlib.Path]:
+    hsaco = pathlib.Path(tmpd) / f"{obj.stem}.hsaco"
+    raw = obj.read_bytes()
+    cands = []
+    fatbin = pathlib.Path(tmpd) / f"{obj.stem}.fatbin"
+    r_oc = subprocess.run(["objcopy", "--dump-section", f".hip_fatbin={fatbin}", str(obj)], capture_output=True)
+    if r_oc.returncode == 0 and fatbin.is_file() and fatbin.stat().st_size > 0:
+        cands.append(fatbin)
+    for magic in (b"CCOB", b"__CLANG_OFFLOAD_BUNDLE__"):
+        idx = raw.find(magic)
+        if idx >= 0:
+            sliced = pathlib.Path(tmpd) / f"{obj.stem}.{magic[:4].decode('ascii', 'ignore')}.bundle"
+            sliced.write_bytes(raw[idx:])
+            cands.append(sliced)
+    cands.append(obj)
+    for cand in cands:
+        for list_flag in ("-list", "--list"):
+            lst = subprocess.run([str(bundler), "-type=o", f"-input={cand}", list_flag], capture_output=True, text=True)
+            if lst.returncode == 0 and lst.stdout.strip():
+                targets = [t.strip() for t in lst.stdout.splitlines() if t.strip()]
+                gfx_tgt = next((t for t in targets if "gfx1030" in t), None)
+                if gfx_tgt:
+                    ub = subprocess.run(
+                        [str(bundler), "-type=o", f"-targets={gfx_tgt}", f"-input={cand}", f"-output={hsaco}", "-unbundle"],
+                        capture_output=True, text=True,
+                    )
+                    if ub.returncode == 0 and hsaco.is_file() and hsaco.stat().st_size > 0:
+                        return gfx_tgt, hsaco
+        for gfx_tgt in ("hipv4-amdgcn-amd-amdhsa--gfx1030", "hip-amdgcn-amd-amdhsa--gfx1030"):
+            ub = subprocess.run(
+                [str(bundler), "-type=o", f"-targets={gfx_tgt}", f"-input={cand}", f"-output={hsaco}", "-unbundle"],
+                capture_output=True, text=True,
+            )
+            if ub.returncode == 0 and hsaco.is_file() and hsaco.stat().st_size > 0:
+                return gfx_tgt, hsaco
+    magic = b"__CLANG_OFFLOAD_BUNDLE__"
+    idx = raw.find(magic)
+    if idx >= 0:
+        pos = idx + len(magic)
+        (nb,) = struct.unpack_from("<Q", raw, pos)
+        pos += 8
+        for _ in range(nb):
+            off, sz, tlen = struct.unpack_from("<QQQ", raw, pos)
+            pos += 24
+            triple = raw[pos : pos + tlen].decode("utf-8", "replace")
+            pos += tlen
+            if "gfx1030" in triple and sz > 0:
+                hsaco.write_bytes(raw[idx + off : idx + off + sz])
+                return triple, hsaco
+    raise AssertionError(f"Could not extract gfx1030 hsaco from {obj}")
+
+gpu_lines = []
+with tempfile.TemporaryDirectory() as tmpd:
+    for obj_rel in (
+        "CMakeFiles/maya-hy4.dir/src/ds4/ds4_iq.cu.o",
+        "CMakeFiles/maya-hy4.dir/src/hy4/hy4_kernels.cu.o",
+        "CMakeFiles/maya-hy4.dir/src/hy4/hy4_vision.cu.o",
+    ):
+        obj = pathlib.Path("/build-hip") / obj_rel
+        assert obj.is_file(), f"Missing HIP object: {obj}"
+        gfx_tgt, hsaco = extract_gfx1030_hsaco(obj, tmpd)
+        assert hsaco.stat().st_size > 0, f"Empty gfx1030 code object extracted from {obj}"
+        dis = subprocess.run(
+            [str(llvm_objdump), "-d", "--mcpu=gfx1030", str(hsaco)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        assert len(dis) > 1000, f"Unexpectedly tiny disassembly for {obj}"
+        patterns = {
+            "v_dot4_i32_i8": r"v_dot4c?_i32_i8",
+            "v_dot2_f32_f16": r"v_dot2c?_f32_f16",
+            "v_permlanex16_b32": r"v_permlanex16_b32",
+            "row_xmask": r"row_xmask",
+            "s_sleep": r"s_sleep",
+            "v_perm_b32": r"v_perm_b32",
+        }
+        counts = {inst: len(re.findall(pat, dis)) for inst, pat in patterns.items()}
+        max_spill_vgpr = 0
+        hot_scratch = 0
+        if llvm_readobj.is_file():
+            notes = subprocess.run(
+                [str(llvm_readobj), "--notes", str(hsaco)],
+                capture_output=True, text=True,
+            ).stdout
+            spills = [int(x) for x in re.findall(r"spill_vgpr_count:\s*(\d+)", notes)]
+            if spills:
+                max_spill_vgpr = max(spills)
+            for kblock in re.split(r"\n\s*-\s+\.", notes):
+                if any(h in kblock for h in ("attn_fdot2", "widen_rows_f16", "widen_heads_f16", "moe_sort")):
+                    sc = [int(x) for x in re.findall(r"(?:private|scratch)_segment_fixed_size:\s*(\d+)", kblock)]
+                    if sc:
+                        hot_scratch = max(hot_scratch, max(sc))
+        is_zero_spill = obj.name in ("hy4_kernels.cu.o", "ds4_iq.cu.o")
+        summary = (
+            f"{obj.name} [{gfx_tgt}]: bytes={hsaco.stat().st_size} "
+            + " ".join(f"{k}={v}" for k, v in counts.items())
+            + f" spill_vgpr_count={max_spill_vgpr} scratch_segment_fixed_size={hot_scratch}"
+        )
+        gpu_lines.append(summary)
+        if is_zero_spill:
+            assert max_spill_vgpr == 0, f"FAIL: non-zero VGPR spill (spill_vgpr_count={max_spill_vgpr}) in {obj.name}: {summary}"
+            assert hot_scratch == 0, f"FAIL: non-zero scratch_segment_fixed_size={hot_scratch} in {obj.name}: {summary}"
+        if obj.name == "ds4_iq.cu.o":
+            for req in ("v_dot4_i32_i8", "v_permlanex16_b32", "row_xmask"):
+                assert counts[req] > 0, f"Expected {req} > 0 in gfx1030 ds4_iq.cu.o: {summary}"
+        elif obj.name == "hy4_kernels.cu.o":
+            assert counts["v_dot2_f32_f16"] > 0, f"Expected v_dot2_f32_f16 > 0 in gfx1030 hy4_kernels.cu.o: {summary}"
+            fn_blocks = re.split(r"(?=^[0-9a-f]+\s+<[^>]+>:)", dis, flags=re.M)
+            for kname in ("widen_rows_f16", "widen_heads_f16", "attn_fdot2_kernel", "attn_fdot2_64h_kernel"):
+                matches = [b for b in fn_blocks if re.match(rf"^[0-9a-f]+\s+<[^>]*{kname}[^>]*>:", b)]
+                assert matches, f"Missing {kname} symbol in gfx1030 hy4_kernels.cu.o"
+
+pathlib.Path("/out/gfx1030-isa-check.txt").write_text("\n".join(gpu_lines) + "\n", encoding="utf-8")
+print("=== gfx1030 Offload ISA Check PASSED ===")
+print("\n".join(gpu_lines))
+
+# 4. Stage compiled binaries into /out/
+shutil.copy2("/build-hip/maya", "/out/bin/maya")
+shutil.copy2("/build-hip/maya-hy4", "/out/bin/maya-hy4")
+shutil.copy2("/build-vision/bin/maya-vision", "/out/vision/maya-vision")
+shutil.copy2("/build-vision-cpu/bin/maya-vision", "/out/vision-cpu/maya-vision")
+for t in (
+    "glm_model_test",
+    "hy4_plan_test",
+    "hy4_engram_ram_test",
+    "hy4_pipe_plan_test",
+    "hy4_kernels_test",
+    "hy4_experts_test",
+):
+    shutil.copy2(f"/build-hip/{t}", f"/out/tests/{t}")
+print("Staged all engine, vision, and test binaries to /out/")
+PY
+
+# Strip ROCm runtime shared libraries & gfx1030 Tensile kernel tables from builder .venv -> /opt/rocm-runtime/lib
+RUN /opt/build-venv/bin/python - <<'PY'
+import os, pathlib, shutil
+
+venv = pathlib.Path("/opt/build-venv")
+site = next(venv.glob("lib/python*/site-packages"))
+dest = pathlib.Path("/opt/rocm-runtime/lib")
+dest.mkdir(parents=True, exist_ok=True)
+
+# Order: libraries & core packages first so real files win over devel cross-package symlinks
+sdk_pkgs = sorted(site.glob("_rocm_sdk_libraries*")) + sorted(site.glob("_rocm_sdk_core*"))
+devel = site / "_rocm_sdk_devel"
+if devel.is_dir():
+    sdk_pkgs.append(devel)
+
+SKIP_TOP_DIRS = {"cmake", "pkgconfig", "python3", "python3.12", "hip", "clang"}
+KEEP_SUBDIRS = {"rocm_sysdeps", "rocblas", "hipblaslt", "rocsolver", "kpack"}
+
+def copy_entry(src: pathlib.Path, dst: pathlib.Path, root_lib: pathlib.Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        return
+    if src.is_symlink():
+        raw_target = os.readlink(src)
+        resolved = src.resolve()
+        if not resolved.exists():
+            return
+        try:
+            resolved.relative_to(root_lib)
+            in_same_lib = not os.path.isabs(raw_target)
+        except ValueError:
+            in_same_lib = False
+        if in_same_lib:
+            os.symlink(raw_target, dst)
+        elif resolved.is_file():
+            shutil.copy2(resolved, dst)
+        elif resolved.is_dir():
+            shutil.copytree(resolved, dst, symlinks=True, dirs_exist_ok=True)
+    elif src.is_file():
+        shutil.copy2(src, dst)
+
+for pkg in sdk_pkgs:
+    lib_dir = pkg / "lib"
+    if not lib_dir.is_dir():
+        continue
+    for item in sorted(lib_dir.iterdir()):
+        name = item.name
+        if name in SKIP_TOP_DIRS or name.endswith((".a", ".la", ".o", ".bc")):
+            continue
+        if item.is_dir() and not item.is_symlink():
+            if name == "llvm":
+                llvm_lib = item / "lib"
+                if llvm_lib.is_dir():
+                    out_llvm_lib = dest / "llvm" / "lib"
+                    out_llvm_lib.mkdir(parents=True, exist_ok=True)
+                    for sub in sorted(llvm_lib.iterdir()):
+                        if sub.is_dir() and not sub.is_symlink():
+                            continue
+                        if ".so" in sub.name:
+                            copy_entry(sub, out_llvm_lib / sub.name, llvm_lib)
+            elif name in KEEP_SUBDIRS or name.startswith("rocm"):
+                target_dir = dest / name
+                for root_s, dirs_s, files_s in os.walk(item):
+                    dirs_s[:] = [d for d in dirs_s if d not in ("cmake", "pkgconfig", "include")]
+                    rel = pathlib.Path(root_s).relative_to(item)
+                    out_dir = target_dir / rel
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    for fn in files_s:
+                        if fn.endswith((".a", ".la", ".o")):
+                            continue
+                        copy_entry(pathlib.Path(root_s) / fn, out_dir / fn, lib_dir)
+        else:
+            if ".so" in name or name.endswith(".kpack"):
+                copy_entry(item, dest / name, lib_dir)
+
+for pat in ("libamdhip64.so*", "libhipblas.so*", "librocblas.so*"):
+    assert list(dest.glob(pat)), f"Missing required runtime library {pat} in {dest}"
+rocblas_lib = dest / "rocblas" / "library"
+assert rocblas_lib.is_dir() and any(rocblas_lib.iterdir()), f"Missing rocBLAS Tensile kernel tables in {rocblas_lib}"
+broken = [p for p in dest.rglob("*.so*") if p.is_symlink() and not p.exists()]
+assert not broken, f"Broken shared library symlinks in {dest}: {broken[:10]}"
+print(f"Collected stripped ROCm runtime libraries into {dest} ({len(list(dest.glob('*.so*')))} top-level .so entries)")
+PY
+
+
+# ==============================================================================
+# Stage 2: Minimal Runtime Image (Ubuntu 24.04 + Stripped ROCm Runtime)
+# ==============================================================================
+FROM ubuntu:24.04 AS runner
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8 \
+    MAYA_UPDATE_CHECK=0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libatomic1 \
+        libgomp1 \
+        libnuma1 \
+        python3 \
+        python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy Project Maya runtime tree (keep source files needed for MAYA-BUILD.json hash + fixtures)
+COPY --from=builder /src /opt/maya
+RUN rm -rf /opt/maya/.git \
+           /opt/maya/tests \
+           /opt/maya/bench \
+           /opt/maya/ref \
+           /opt/maya/third_party/wheels \
+           /opt/maya/data/glm5-big-dumps \
+           /opt/maya/data/glm-dsa \
+           /opt/maya/data/exl3-exllamav3
+
+# llama.cpp's gguf-py (tokenizer export for tools/iq_pack.py & hy4/pack_gguf.py) + ggml CMakeLists marker
+COPY --from=builder /llama.cpp/gguf-py /opt/maya/third_party/llama.cpp/gguf-py
+COPY --from=builder /llama.cpp/ggml/CMakeLists.txt /opt/maya/third_party/llama.cpp/ggml/CMakeLists.txt
+
+# Stripped ROCm runtime shared libraries & gfx1030 Tensile kernel tables
+COPY --from=builder /opt/rocm-runtime/lib /opt/rocm/lib
+RUN printf '%s\n' \
+        '/opt/rocm/lib' \
+        '/opt/rocm/lib/rocm_sysdeps/lib' \
+        '/opt/rocm/lib/llvm/lib' \
+        > /etc/ld.so.conf.d/rocm.conf \
+    && ldconfig
+ENV ROCM_PATH=/opt/rocm \
+    LD_LIBRARY_PATH=/opt/rocm/lib
+
+# Runtime-only Python .venv matching setup.py's PY_PACKAGES (excluding build-only cmake/ninja)
+RUN mkdir -p /opt/maya/image && python3 - > /opt/maya/image/py-packages.txt <<'PY'
+import ast, re
+tree = ast.parse(open("/opt/maya/setup.py", encoding="utf-8").read())
+found = [
+    node.value for node in ast.walk(tree)
+    if isinstance(node, ast.Assign)
+    and any(isinstance(t, ast.Name) and t.id == "PY_PACKAGES" for t in node.targets)
+]
+assert len(found) == 1, "setup.py: expected one PY_PACKAGES list"
+packages = [
+    p for p in ast.literal_eval(found[0])
+    if re.split(r"[<>=!~;\[ ]", p, maxsplit=1)[0].lower() not in ("cmake", "ninja")
+]
+assert "numpy" in packages, packages
+print("\n".join(packages))
+PY
+RUN --mount=type=cache,id=project-maya-gfx1030-pip,target=/root/.cache/pip \
+    python3 -m venv /opt/maya/.venv \
+    && /opt/maya/.venv/bin/pip install --upgrade pip \
+    && /opt/maya/.venv/bin/pip install -r /opt/maya/image/py-packages.txt \
+    && /opt/maya/.venv/bin/pip freeze > /opt/maya/image/pip-freeze.txt
+
+# Install compiled Hy4 & GLM engines, portable CPU/HIP vision encoders, tests, and build reports
+COPY --from=builder /out/bin/maya /opt/maya/build-hip/maya
+COPY --from=builder /out/bin/maya-hy4 /opt/maya/build-hip/maya-hy4
+COPY --from=builder /out/vision/maya-vision /opt/maya/build-vision/bin/maya-vision
+COPY --from=builder /out/vision-cpu/maya-vision /opt/maya/build-vision-cpu/bin/maya-vision
+COPY --from=builder /out/tests/ /opt/maya/tests/
+COPY --from=builder /out/cpu-flags.txt \
+                    /out/hip-architectures.txt \
+                    /out/host-isa-check.txt \
+                    /out/gfx1030-isa-check.txt \
+                    /opt/maya/image/
+
+# Stamp combined fork image version (<VERSION>.<VERSION.gfx1030>, e.g. 1.1.84.1)
+RUN set -eu; \
+    up="$(tr -d '[:space:]' < /opt/maya/VERSION)"; \
+    rev="$(tr -d '[:space:]' < /opt/maya/docker/VERSION.gfx1030)"; \
+    case "$rev" in ''|*[!0-9]*) echo "ERROR: invalid VERSION.gfx1030 '$rev'" >&2; exit 1 ;; esac; \
+    printf '%s.%s\n' "$up" "$rev" > /opt/maya/image/version.txt; \
+    cp /opt/maya/image/version.txt /opt/maya/version.txt
+
+# Pre-stamp .venv/.strata-pip.json, build-hip/MAYA-BUILD.json, and build-vision/MAYA-BUILD.json
+# matching maya.py's exact schema so startup never recompiles
+RUN /opt/maya/.venv/bin/python - <<'PY'
+import json, pathlib, sys, time
+sys.path.insert(0, "/opt/maya")
+import setup as S
+import maya
+
+pkgs = [ln.strip() for ln in pathlib.Path("/opt/maya/image/py-packages.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+pathlib.Path("/opt/maya/.venv/.strata-pip.json").write_text(json.dumps(sorted(set(pkgs)), indent=0), encoding="utf-8")
+
+archs = [
+    a.strip()
+    for a in pathlib.Path("/opt/maya/image/hip-architectures.txt").read_text(encoding="utf-8").replace(",", ";").split(";")
+    if a.strip()
+]
+now = time.strftime("%Y-%m-%d %H:%M")
+llama = "/opt/maya/third_party/llama.cpp"
+
+maya.select_build_backend("hip")
+assert maya.STAMP == pathlib.Path("/opt/maya/build-hip/MAYA-BUILD.json"), maya.STAMP
+assert maya.VSTAMP == pathlib.Path("/opt/maya/build-vision/MAYA-BUILD.json"), maya.VSTAMP
+
+eng_src = S.source_hash(S.ENGINE_SOURCES)
+eng_meta = {
+    "backend": "hip",
+    "src": eng_src,
+    "archs": archs,
+    "rocm": "/opt/rocm",
+    "gpu_ids": [0, 1],
+    "llama": llama,
+    "lib_dirs": ["/opt/rocm/lib"],
+    "date": now,
+    "targets": ["maya", "maya-hy4"],
+}
+maya.STAMP.write_text(json.dumps(eng_meta, indent=1), encoding="utf-8")
+
+vis_src = S.source_hash(("tools/vision",))
+vis_meta = {
+    "src": vis_src,
+    "archs": archs,
+    "llama": llama,
+    "backend": "hip",
+    "date": now,
+}
+maya.VSTAMP.write_text(json.dumps(vis_meta, indent=1), encoding="utf-8")
+
+assert maya.EXE.is_file(), f"Missing {maya.EXE}"
+assert maya.HY4_EXE.is_file(), f"Missing {maya.HY4_EXE}"
+assert maya.VEXE.is_file(), f"Missing {maya.VEXE}"
+assert eng_meta["backend"] == "hip" and eng_meta["src"] == S.source_hash(S.ENGINE_SOURCES)
+assert "maya" in eng_meta["targets"] and "maya-hy4" in eng_meta["targets"] and "gfx1030" in eng_meta["archs"]
+assert vis_meta["src"] == S.source_hash(("tools/vision",)) and "gfx1030" in vis_meta["archs"]
+print(f"Pre-stamped MAYA-BUILD.json OK: engine src={eng_src} archs={archs}; vision src={vis_src}")
+PY
+
+# Verify dynamic library linkage (ldd) has ZERO "not found" on ALL built binaries,
+# verify CLI entrypoints, gguf-py import, strict LF on entrypoint script, and offline Hy4 tests
+RUN set -euo pipefail; \
+    for bin in \
+        /opt/maya/build-hip/maya \
+        /opt/maya/build-hip/maya-hy4 \
+        /opt/maya/build-vision/bin/maya-vision \
+        /opt/maya/build-vision-cpu/bin/maya-vision \
+        /opt/maya/tests/*; do \
+        out="$(ldd "$bin" 2>&1)"; \
+        if echo "$out" | grep -q 'not found'; then \
+            echo "ERROR: unresolved shared library in $bin:" >&2; \
+            echo "$out" | grep 'not found' >&2; \
+            exit 1; \
+        fi; \
+    done; \
+    echo "Verified ldd (0 missing libraries) across engine, vision, and test binaries"; \
+    chmod +x /opt/maya/docker/entrypoint-gfx1030.sh /opt/maya/maya.sh; \
+    /opt/maya/.venv/bin/python -c 'import pathlib; b = pathlib.Path("/opt/maya/docker/entrypoint-gfx1030.sh").read_bytes(); assert b"\r" not in b, "CRLF detected in entrypoint-gfx1030.sh"'; \
+    sh -n /opt/maya/docker/entrypoint-gfx1030.sh; \
+    /opt/maya/.venv/bin/python /opt/maya/serve/server.py --help >/dev/null; \
+    /opt/maya/.venv/bin/python /opt/maya/tools/iq_pack.py --help >/dev/null; \
+    /opt/maya/.venv/bin/python /opt/maya/tools/hy4/pack_gguf.py --help >/dev/null; \
+    /opt/maya/tests/hy4_plan_test; \
+    /opt/maya/tests/hy4_engram_ram_test; \
+    /opt/maya/tests/hy4_pipe_plan_test; \
+    /opt/maya/tests/hy4_experts_test --cpu-q4x; \
+    cd /opt/maya && /opt/maya/.venv/bin/python -c 'import sys; sys.path.insert(0, "tools"); import _paths; _paths.add_gguf_py(); import gguf'; \
+    test -s /opt/maya/data/expert-profile-glm.bin
+
+ARG IMAGE_VERSION=""
+LABEL org.opencontainers.image.title="Project Maya (AMD RDNA2 gfx1030)" \
+      org.opencontainers.image.description="Project Maya v1.1.84.1 for AMD RDNA2 gfx1030 (Hy4-Flash TP=2/CPU-lane optimized, Haswell AVX2 portable)" \
+      org.opencontainers.image.version="${IMAGE_VERSION}"
+
+WORKDIR /opt/maya
+EXPOSE 8080
+VOLUME ["/data"]
+
+# Generous 1200s start-period accommodates cold loading + warm-up on large MoE packs.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=1200s --retries=3 \
+    CMD curl -fs "http://127.0.0.1:${MAYA_PORT:-${PORT:-8080}}/health" >/dev/null || exit 1
+
+ENTRYPOINT ["/opt/maya/docker/entrypoint-gfx1030.sh"]

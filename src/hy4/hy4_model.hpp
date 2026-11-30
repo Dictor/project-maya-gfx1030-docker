@@ -71,6 +71,8 @@ struct Options {
     bool vision = true;           // the vision tower (the pack's mmproj file) on the main GPU: a picture's room is lent by
                                   // the prompt buffers while it is read (made longer by what they lack of it, if anything)
     bool vision_auto = true;      // (not asked for by name: a pack without one runs text only, no error)
+    int engram_ram = -1;          // -1: read HY4_EG_RAM env (default off); 0: disk mmap; 1: anonymous RAM; 2: anonymous RAM + mlock
+    int lane_ram = -1;            // -1: read HY4_LANE_RAM env (default off); 0: disk mmap; 1: anonymous RAM; 2: anonymous RAM + mlock
     bool room_report = false;     // --room-report: say how much less free VRAM each GPU could have had with this start's
                                   // choices unchanged (Model::room_report; the plan only - the start is the same)
     std::string gpu_fetch;        // --gpu-fetch off|auto|gpu|lane|K (empty: HY4_FETCH, else off) - see Impl::Fetch

@@ -111,9 +111,23 @@ struct CpuExperts {
     // (HY4_PSTREAM: an expert's blob in pinned RAM, gate / up / down at these offsets - null: the matrices above)
     const uint8_t* const* blobp = nullptr;
     size_t off_g = 0, off_u = 0, off_d = 0;
-    const uint8_t* G(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_g : gate + e * (step ? step : g_stride); }
-    const uint8_t* U(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_u : up + e * (step ? step : g_stride); }
-    const uint8_t* D(size_t e) const { return blobp && blobp[e] ? blobp[e] + off_d : down + e * (step ? step : d_stride); }
+    // Optional per-expert pointers into anonymous RAM (HY4_LANE_RAM=1); nullptr falls back to file mmap.
+    std::vector<const uint8_t*> ram_gate, ram_up, ram_down;
+    const uint8_t* G(size_t e) const {
+        if (blobp && blobp[e]) return blobp[e] + off_g;
+        if (e < ram_gate.size() && ram_gate[e] != nullptr) return ram_gate[e];
+        return gate + e * (step ? step : g_stride);
+    }
+    const uint8_t* U(size_t e) const {
+        if (blobp && blobp[e]) return blobp[e] + off_u;
+        if (e < ram_up.size() && ram_up[e] != nullptr) return ram_up[e];
+        return up + e * (step ? step : g_stride);
+    }
+    const uint8_t* D(size_t e) const {
+        if (blobp && blobp[e]) return blobp[e] + off_d;
+        if (e < ram_down.size() && ram_down[e] != nullptr) return ram_down[e];
+        return down + e * (step ? step : d_stride);
+    }
     float limit = 0.0f;
     std::shared_ptr<Q4xSet> q4x;         // (null: no copies for this layer)
     size_t q4x_gu = 0, q4x_d = 0;        // the form's bytes of an expert's gate (= up) matrix, its down matrix

@@ -747,8 +747,280 @@ void lane_waits_cases() {
     std::printf("  CPU lane's waits by system and environment: %s\n", fails ? "FAILED" : "ok");
 }
 
-int main() {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_IQ_MMQ)
+void run_mmq_case(int tg, int td, int n_exp, int T, int E, int F, float limit, std::mt19937& rng) {
+    const int nu = 4;
+    const size_t gb = iq::row_bytes(tg, E) * F, db = iq::row_bytes(td, F) * E;
+    auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+    const size_t tr[3] = {0, al(gb), 2 * al(gb)}, blob = al(2 * al(gb) + db);
+    std::vector<uint8_t> host(blob * n_exp);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    for (int e = 0; e < n_exp; ++e) {
+        uint8_t* b = host.data() + (size_t) e * blob;
+        for (int role = 0; role < 3; ++role) {
+            const int type = role < 2 ? tg : td, k = role < 2 ? E : F, n = role < 2 ? F : E;
+            for (int r = 0; r < n; ++r) {
+                uint8_t* row = b + tr[role] + (size_t) r * iq::row_bytes(type, k);
+                if (type == iq::kQ8_0) {
+                    std::vector<float> w(k);
+                    for (float& v : w) v = nd(rng);
+                    quant_q8_0(w.data(), k, row);
+                } else {
+                    random_k(type, k, row, rng);
+                }
+            }
+        }
+    }
+    uint8_t* dw;
+    CU(cudaMalloc(&dw, host.size()));
+    CU(cudaMemcpy(dw, host.data(), host.size(), cudaMemcpyHostToDevice));
+    std::vector<float> x((size_t) T * E);
+    std::normal_distribution<float> nx(0.0f, 1.0f);
+    for (float& v : x) v = nx(rng);
+    std::vector<int> ids((size_t) T * nu);
+    std::vector<float> w((size_t) T * nu);
+    std::uniform_int_distribution<int> pick(0, n_exp - 1);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < nu; ++j) {
+            int e;
+            bool dup;
+            do {
+                e = pick(rng);
+                dup = false;
+                for (int q = 0; q < j; ++q) dup |= ids[(size_t) t * nu + q] == e;
+            } while (dup);
+            ids[(size_t) t * nu + j] = e;
+            w[(size_t) t * nu + j] = 0.25f + 0.1f * j;
+        }
+    cudaStream_t s;
+    CU(cudaStreamCreate(&s));
+    float *dx, *dy_ref, *dy_mmq, *dw_, *dout_ref, *dout_mmq;
+    int *dids, *bounds, *tok, *row_of;
+    uint16_t* h16;
+    CU(cudaMalloc(&dx, sizeof(float) * T * E));
+    CU(cudaMalloc(&dy_ref, sizeof(float) * T * nu * E));
+    CU(cudaMalloc(&dy_mmq, sizeof(float) * T * nu * E));
+    CU(cudaMalloc(&dw_, sizeof(float) * T * nu));
+    CU(cudaMalloc(&dout_ref, sizeof(float) * T * E));
+    CU(cudaMalloc(&dout_mmq, sizeof(float) * T * E));
+    CU(cudaMalloc(&dids, sizeof(int) * T * nu));
+    CU(cudaMalloc(&bounds, sizeof(int) * (n_exp + 1)));
+    CU(cudaMalloc(&tok, sizeof(int) * T * nu));
+    CU(cudaMalloc(&row_of, sizeof(int) * T * nu));
+    CU(cudaMalloc(&h16, sizeof(uint16_t) * T * nu * F));
+    CU(cudaMemcpy(dx, x.data(), sizeof(float) * T * E, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(dids, ids.data(), sizeof(int) * T * nu, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(dw_, w.data(), sizeof(float) * T * nu, cudaMemcpyHostToDevice));
+    hy4::k::moe_sort(dids, T, nu, n_exp, bounds, tok, row_of, s);
+    std::vector<int> hb((size_t) n_exp + 1);
+    CU(cudaMemcpyAsync(hb.data(), bounds, sizeof(int) * (n_exp + 1), cudaMemcpyDeviceToHost, s));
+    CU(cudaStreamSynchronize(s));
+    int mr = 0;
+    for (int e = 0; e < n_exp; ++e) mr = std::max(mr, hb[(size_t) e + 1] - hb[(size_t) e]);
+
+    iq::SetArgs sa;
+    sa.wbase = dw;
+    sa.stride = blob;
+    sa.tr[0] = tr[0];
+    sa.tr[1] = tr[1];
+    sa.tr[2] = tr[2];
+    sa.bounds = bounds;
+    sa.max_rows = mr;
+    sa.n_exp = n_exp;
+    sa.n_embd = E;
+    sa.n_ff = F;
+    sa.limit = limit;
+    sa.xf = dx;
+    sa.idx = tok;
+    sa.ldx = E;
+    sa.h = h16;
+    sa.ldo = F;
+    sa.tg = tg;
+    sa.td = td;
+
+    CHECK(iq::set_gate_up(sa, s));
+    iq::SetArgs sd = sa;
+    sd.xf = nullptr;
+    sd.idx = nullptr;
+    sd.xh = h16;
+    sd.ldx = F;
+    sd.h = nullptr;
+    sd.y = dy_ref;
+    sd.ldo = E;
+    CHECK(iq::set_down(sd, s));
+    hy4::k::moe_combine(dy_ref, row_of, dw_, T, nu, E, dout_ref, s);
+
+    {
+        iq::MmqRowsScope mmq_scope(hb[(size_t) n_exp], hb.data());
+        CHECK(iq::set_gate_up(sa, s));
+        sd.y = dy_mmq;
+        CHECK(iq::set_down(sd, s));
+    }
+    hy4::k::moe_combine(dy_mmq, row_of, dw_, T, nu, E, dout_mmq, s);
+
+    std::vector<float> ref((size_t) T * E), got((size_t) T * E);
+    CU(cudaMemcpy(ref.data(), dout_ref, sizeof(float) * ref.size(), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(got.data(), dout_mmq, sizeof(float) * got.size(), cudaMemcpyDeviceToHost));
+    double d2 = 0, r2 = 0, g2 = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        d2 += (double) (got[i] - ref[i]) * (got[i] - ref[i]);
+        r2 += (double) ref[i] * ref[i];
+        g2 += (double) got[i] * got[i];
+    }
+    const double rel = std::sqrt(d2 / std::max(r2, 1e-30));
+    std::printf("  MMQ vs tiles %s/%s E=%d F=%d limit=%.1f rows=%d: rel %.2e (|out|=%.2e)\n",
+                iq::name(tg), iq::name(td), E, F, (double) limit, hb[(size_t) n_exp], rel, std::sqrt(g2));
+    CHECK(r2 > 1e-6 && g2 > 1e-6 && rel < 2.5e-2);
+
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dy_ref);
+    cudaFree(dy_mmq);
+    cudaFree(dw_);
+    cudaFree(dout_ref);
+    cudaFree(dout_mmq);
+    cudaFree(dids);
+    cudaFree(bounds);
+    cudaFree(tok);
+    cudaFree(row_of);
+    cudaFree(h16);
+    cudaStreamDestroy(s);
+}
+
+void run_dense_mmq_case(int type, int n, int k, int rows, std::mt19937& rng) {
+    const size_t rb = iq::row_bytes(type, k);
+    std::vector<uint8_t> w(rb * n);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    for (int r = 0; r < n; ++r) {
+        uint8_t* row = w.data() + (size_t) r * rb;
+        if (type == iq::kQ8_0) {
+            std::vector<float> fw(k);
+            for (float& v : fw) v = nd(rng);
+            quant_q8_0(fw.data(), k, row);
+        } else {
+            random_k(type, k, row, rng);
+        }
+    }
+    std::vector<float> x((size_t) rows * k);
+    std::normal_distribution<float> nx(0.0f, 1.0f);
+    for (float& v : x) v = nx(rng);
+    uint8_t* dw;
+    float *dx, *dy, *dy_ref;
+    int8_t* xq;
+    float* xd;
+    CU(cudaMalloc(&dw, w.size()));
+    CU(cudaMalloc(&dx, sizeof(float) * x.size()));
+    CU(cudaMalloc(&dy, sizeof(float) * rows * n));
+    CU(cudaMalloc(&dy_ref, sizeof(float) * rows * n));
+    CU(cudaMalloc(&xq, (size_t) rows * k));
+    CU(cudaMalloc(&xd, sizeof(float) * rows * (k / 32)));
+    CU(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice));
+    cudaStream_t s;
+    CU(cudaStreamCreate(&s));
+
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+        const int nc = std::min(16, rows - r0);
+        hy4::k::q8_rows(dx + (size_t) r0 * k, k, nc, k, xq, xd, s);
+        iq::MvJob j;
+        j.w = dw;
+        j.ld = rb;
+        j.type = type;
+        j.k = k;
+        j.n = n;
+        j.ncol = nc;
+        j.xq = xq;
+        j.xd = xd;
+        j.y = dy_ref + (size_t) r0 * n;
+        j.ycs = n;
+        CHECK(iq::mv(&j, 1, s));
+    }
+    CHECK(iq::dense_mmq(type, dw, n, k, dx, (size_t) k, rows, dy, (size_t) n, s));
+    CU(cudaStreamSynchronize(s));
+
+    std::vector<float> ref((size_t) rows * n), got((size_t) rows * n);
+    CU(cudaMemcpy(ref.data(), dy_ref, sizeof(float) * ref.size(), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(got.data(), dy, sizeof(float) * got.size(), cudaMemcpyDeviceToHost));
+    double d2 = 0, r2 = 0, g2 = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        d2 += (double) (got[i] - ref[i]) * (got[i] - ref[i]);
+        r2 += (double) ref[i] * ref[i];
+        g2 += (double) got[i] * got[i];
+    }
+    const double rel = std::sqrt(d2 / std::max(r2, 1e-30));
+    std::printf("  dense_mmq %s [%d x %d] rows=%d: rel %.2e\n", iq::name(type), n, k, rows, rel);
+    CHECK(r2 > 1e-6 && g2 > 1e-6 && rel < 2.0e-2);
+
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dy);
+    cudaFree(dy_ref);
+    cudaFree(xq);
+    cudaFree(xd);
+    cudaStreamDestroy(s);
+}
+#endif
+
+void cpu_q4x_cases() {
+    namespace iqc = maya::ds4::gguf;
+    CHECK(iqc::iq_cpu_q4x_ok(16));   // GGML_TYPE_IQ2_XXS
+    CHECK(iqc::iq_cpu_q4x_ok(18));   // GGML_TYPE_IQ3_XXS
+    const int n_embd = 512, n_ff = 256;
+    iqc::IqCpu fmt{};
+    std::string err;
+    CHECK(iqc::iq_cpu_fmt(18, 18, n_embd, n_ff, fmt, err));
+    const size_t qb_gu = iqc::iq_cpu_q4x_row_bytes(n_embd), qb_d = iqc::iq_cpu_q4x_row_bytes(n_ff);
+    std::vector<uint8_t> wg(fmt.gu_row * n_ff), wu(fmt.gu_row * n_ff), wd(fmt.d_row * n_embd);
+    std::vector<uint8_t> qg(qb_gu * n_ff), qu(qb_gu * n_ff), qd(qb_d * n_embd);
+    std::mt19937 rng(123);
+    auto fill_iq3 = [&](std::vector<uint8_t>& buf, int cols, size_t rb) {
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = (uint8_t) (rng() & 255u);
+        for (int r = 0; r < (int) (buf.size() / rb); ++r)
+            for (int b = 0; b < cols / 256; ++b) {
+                uint8_t* p = buf.data() + (size_t) r * rb + (size_t) b * 98;
+                uint16_t d = 0x2400u + (uint16_t) (rng() & 0x03ffu);
+                std::memcpy(p, &d, 2);
+            }
+    };
+    fill_iq3(wg, n_embd, fmt.gu_row);
+    fill_iq3(wu, n_embd, fmt.gu_row);
+    fill_iq3(wd, n_ff, fmt.d_row);
+    iqc::iq_cpu_q4x_convert(wg.data(), fmt.gu_row, n_ff, n_embd, qg.data(), 18);
+    iqc::iq_cpu_q4x_convert(wu.data(), fmt.gu_row, n_ff, n_embd, qu.data(), 18);
+    iqc::iq_cpu_q4x_convert(wd.data(), fmt.d_row, n_embd, n_ff, qd.data(), 18);
+    for (int nt : {1, 2, 4}) {
+        std::vector<float> x((size_t) nt * n_embd), ref_ff((size_t) nt * n_ff), q4_ff((size_t) nt * n_ff),
+                           ref_out((size_t) nt * n_embd), q4_out((size_t) nt * n_embd);
+        std::vector<uint8_t> ax((size_t) nt * fmt.act_bytes), ah((size_t) nt * fmt.h_bytes);
+        std::vector<const void*> ap((size_t) nt), hp((size_t) nt);
+        std::vector<float*> fref((size_t) nt), fq4((size_t) nt), oref((size_t) nt), oq4((size_t) nt);
+        for (int t = 0; t < nt; ++t) {
+            for (int d = 0; d < n_embd; ++d) x[(size_t) t * n_embd + d] = ((float) ((int) (rng() % 2001) - 1000)) * 1e-3f;
+            iqc::iq_cpu_quant(fmt.gu_act, x.data() + (size_t) t * n_embd, n_embd, ax.data() + (size_t) t * fmt.act_bytes);
+            ap[(size_t) t] = ax.data() + (size_t) t * fmt.act_bytes;
+            fref[(size_t) t] = ref_ff.data() + (size_t) t * n_ff;
+            fq4[(size_t) t] = q4_ff.data() + (size_t) t * n_ff;
+            oref[(size_t) t] = ref_out.data() + (size_t) t * n_embd;
+            oq4[(size_t) t] = q4_out.data() + (size_t) t * n_embd;
+        }
+        iqc::iq_cpu_gate_up(fmt, wg.data(), wu.data(), ap.data(), nt, fref.data(), 0, n_ff, 7.0f);
+        iqc::iq_cpu_q4x_gate_up(fmt, qg.data(), qu.data(), ap.data(), nt, fq4.data(), 0, n_ff, 7.0f);
+        CHECK(std::memcmp(ref_ff.data(), q4_ff.data(), ref_ff.size() * sizeof(float)) == 0);
+        for (int t = 0; t < nt; ++t) {
+            iqc::iq_cpu_quant(fmt.d_act, ref_ff.data() + (size_t) t * n_ff, n_ff, ah.data() + (size_t) t * fmt.h_bytes);
+            hp[(size_t) t] = ah.data() + (size_t) t * fmt.h_bytes;
+        }
+        iqc::iq_cpu_down(fmt, wd.data(), hp.data(), nt, oref.data(), 0, n_embd);
+        iqc::iq_cpu_q4x_down(fmt, qd.data(), hp.data(), nt, oq4.data(), 0, n_embd);
+        CHECK(std::memcmp(ref_out.data(), q4_out.data(), ref_out.size() * sizeof(float)) == 0);
+    }
+    std::printf("  cpu_q4x (IQ2_XXS & IQ3_XXS bit-exact): %s\n", fails ? "FAILED" : "ok");
+}
+
+int main(int argc, char** argv) {
     lane_waits_cases();
+    cpu_q4x_cases();
+    if (argc > 1 && std::strcmp(argv[1], "--cpu-q4x") == 0) return fails ? 1 : 0;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         if (fails) return 1;
@@ -810,6 +1082,16 @@ int main() {
             run_case(ty, iq::kQ6_K, 24, 1, rng, 512, false);
             run_case(ty, iq::kQ6_K, 24, 3, rng, 512, false);
         }
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_IQ_MMQ)
+    // Hy4-Flash shapes (unclamped limit=0.0f + batched > 8192 rows) on MMQ vs FP32 tiles
+    run_mmq_case(iq::kIQ3_XXS, iq::kIQ3_XXS, 24, 128, 1024, 1024, 0.0f, rng);
+    run_mmq_case(iq::kIQ2_XXS, iq::kIQ2_XXS, 24, 128, 1024, 768, 0.0f, rng);
+    run_mmq_case(iq::kQ4_K, iq::kQ6_K, 24, 128, 1024, 1024, 10.0f, rng);
+    run_mmq_case(iq::kIQ3_XXS, iq::kIQ3_XXS, 24, 2304, 1024, 1024, 0.0f, rng);   // > 8192 rows -> multi-batch
+    for (int ty : {iq::kQ4_K, iq::kQ6_K, iq::kQ8_0, iq::kIQ3_XXS, iq::kIQ4_XS})
+        run_dense_mmq_case(ty, 512, 1024, 96, rng);
+    run_dense_mmq_case(iq::kQ4_K, 256, 2048, 600, rng);   // exercises dense_mmq row chunking
+#endif
     std::printf("hy4_experts_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

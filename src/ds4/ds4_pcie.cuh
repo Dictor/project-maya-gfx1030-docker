@@ -45,7 +45,8 @@ __device__ __forceinline__ unsigned long long pull_clock() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
-#elif defined(__GFX11__) || defined(__GFX12__)
+#elif defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1030__) || defined(__gfx1031__) || \
+    defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
     return (unsigned long long) wall_clock64() * 10ull;
 #else
     return 0ull;

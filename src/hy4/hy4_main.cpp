@@ -3,7 +3,7 @@
 //   maya-hy4 --pack <model>/maya-hy4 --serve [--gpus 0,1,...] [--max-context N] [--chunk N] [--eos id,id,...]
 //            [--drafting auto|on|off|mtp|dfly2 | --mtp | --dfly2 [--draft N] [--draft-floor P]] [--vram-experts F]
 //            [--cpu-threads N] [--profile F] [--profile-out F]
-//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8] [--engram-ram off|on|lock]
+//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8] [--engram-ram off|on|lock|auto]
 //            [--lane-ram off|on|lock]
 //            [--kv-streaming on|off|auto] [--kv-resident N] [--kv-spill on|off|auto] [--kv-spill-dir D]
 //            [--room-report] [--gpu-fetch off|auto|gpu|lane|K]
@@ -2212,7 +2212,7 @@ int main(int argc, char** argv) {
             const std::string v = next();
             const int mode = hy4::parse_engram_ram_mode(v.c_str());
             if (mode < 0) {
-                std::fprintf(stderr, "--engram-ram: off, on or lock\n");
+                std::fprintf(stderr, "--engram-ram: off, on, lock or auto\n");
                 return 2;
             }
             o.engram_ram = mode;

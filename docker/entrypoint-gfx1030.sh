@@ -41,8 +41,8 @@ export MAYA_UPDATE_CHECK="${MAYA_UPDATE_CHECK:-0}"
 # - HY4_HOT=1: hot expert tracking / start placement
 # - HY4_PP=1 / HY4_PIPE_BALANCE=1: 2-GPU layer-split prompt pipelining with host-staged hop fallback
 export HY4_PROMPT_F16="${HY4_PROMPT_F16:-1}"
-export HY4_EG_RAM="${HY4_EG_RAM:-0}"
-export HY4_EG_POPULATE="${HY4_EG_POPULATE:-0}"
+export HY4_EG_RAM="${HY4_EG_RAM:-auto}"
+export HY4_EG_POPULATE="${HY4_EG_POPULATE:-auto}"
 export HY4_PSTREAM="${HY4_PSTREAM:-1}"
 export HY4_LANE_RAM="${HY4_LANE_RAM:-1}"
 export HY4_LOAD_SEQ="${HY4_LOAD_SEQ:-0}"
@@ -431,8 +431,10 @@ if family == "hy4":
             args += ["--engram-ram", "on"]
         elif hy4_eg_ram_cfg in ("2", "lock", "mlock"):
             args += ["--engram-ram", "lock"]
+        elif hy4_eg_ram_cfg == "auto":
+            args += ["--engram-ram", "auto"]
         else:
-            sys.exit(f"[maya-gfx1030] ERROR: MAYA_HY4_ENGRAM_RAM='{hy4_eg_ram_cfg}' must be off, on, or lock.")
+            sys.exit(f"[maya-gfx1030] ERROR: MAYA_HY4_ENGRAM_RAM='{hy4_eg_ram_cfg}' must be off, on, lock, or auto.")
 
     hy4_lane_ram_cfg = (os.environ.get("MAYA_HY4_LANE_RAM") or "").strip().lower()
     if hy4_lane_ram_cfg:

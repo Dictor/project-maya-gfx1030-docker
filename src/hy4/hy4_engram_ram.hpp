@@ -33,6 +33,7 @@ enum EngramRamMode {
     kEgRamOff = 0,
     kEgRamOn = 1,
     kEgRamLock = 2,
+    kEgRamAuto = 3,
 };
 
 inline int parse_engram_ram_mode(const char* s) {
@@ -45,20 +46,65 @@ inline int parse_engram_ram_mode(const char* s) {
     if (v == "0" || v == "off" || v == "false" || v == "no") return kEgRamOff;
     if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "ram") return kEgRamOn;
     if (v == "2" || v == "lock" || v == "mlock") return kEgRamLock;
+    if (v == "auto") return kEgRamAuto;
     return -1;
 }
 
 inline int resolve_ram_mode(int cli_mode, const char* env_name) {
-    if (cli_mode >= 0) return cli_mode <= kEgRamLock ? cli_mode : kEgRamLock;
+    if (cli_mode >= 0) {
+        if (cli_mode == kEgRamAuto) return kEgRamOn;
+        return cli_mode <= kEgRamLock ? cli_mode : kEgRamLock;
+    }
     const char* env_val = env_name ? std::getenv(env_name) : nullptr;
     const int parsed = parse_engram_ram_mode(env_val);
+    if (parsed == kEgRamAuto) return kEgRamOn;
     return parsed >= 0 ? parsed : kEgRamOff;
 }
 
 inline int resolve_engram_ram_mode(int cli_mode, const char* env_val = std::getenv("HY4_EG_RAM")) {
-    if (cli_mode >= 0) return cli_mode <= kEgRamLock ? cli_mode : kEgRamLock;
+    if (cli_mode >= 0) return cli_mode <= kEgRamAuto ? cli_mode : kEgRamAuto;
     const int parsed = parse_engram_ram_mode(env_val);
     return parsed >= 0 ? parsed : kEgRamOff;
+}
+
+// Computes how many prefix bytes of the Engram table fit in anonymous RAM under `avail_bytes - headroom_gb`:
+//   - If full table + `extra_bytes` (token_embd + engram_scales) fit, returns `eg_bytes` and sets `load_extra = true`.
+//   - Otherwise, fits as large a 4 MiB-aligned prefix of `eg_bytes` (>= `min_part_bytes`) as `avail_bytes - headroom_gb`
+//     holds, prioritizing `extra_bytes` when both `extra_bytes` and `>= min_part_bytes` fit.
+//   - If `avail_bytes == 0` (unknown OS metric) and not `force`, returns 0 in auto mode to avoid blind allocation.
+inline uint64_t compute_auto_engram_ram_bytes(uint64_t eg_bytes, uint64_t extra_bytes, uint64_t avail_bytes,
+                                              double headroom_gb, bool force, bool& load_extra,
+                                              uint64_t min_part_bytes = uint64_t{4} << 30) {
+    load_extra = false;
+    if (eg_bytes == 0) return 0;
+    if (force) {
+        load_extra = true;
+        return eg_bytes;
+    }
+    if (avail_bytes == 0) return 0;
+    const double headroom_bytes = std::max(0.0, headroom_gb) * 1073741824.0;
+    if ((double) avail_bytes <= headroom_bytes) return 0;
+    const uint64_t budget = (uint64_t) ((double) avail_bytes - headroom_bytes);
+    if (budget >= eg_bytes + extra_bytes) {
+        load_extra = true;
+        return eg_bytes;
+    }
+    if (budget >= eg_bytes) {
+        load_extra = false;
+        return eg_bytes;
+    }
+    uint64_t rem = budget;
+    if (extra_bytes > 0 && budget >= extra_bytes + min_part_bytes) {
+        rem = budget - extra_bytes;
+        load_extra = true;
+    }
+    constexpr uint64_t kAlign = uint64_t{4} << 20;
+    const uint64_t part = (rem / kAlign) * kAlign;
+    if (part < std::min(eg_bytes, min_part_bytes)) {
+        load_extra = (extra_bytes > 0 && budget >= extra_bytes);
+        return 0;
+    }
+    return std::min(eg_bytes, part);
 }
 
 inline bool check_engram_ram_budget(uint64_t need_bytes, uint64_t avail_bytes, double headroom_gb, bool force,

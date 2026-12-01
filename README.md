@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.1.84</code> GLM-5.3 intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.1.84</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.3</code> (also tagged <code>:1.1.84.3</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.4</code> (also tagged <code>:1.1.84.4</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -16,7 +16,7 @@ For full deployment instructions, Mode 3 environment knobs, and ready-to-run `do
 
 ---
 
-## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.3`)
+## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.4`)
 
 - **Hy4-Flash & DS4 RDNA2 (`gfx1030`) & AVX2 compute upgrades** (`src/ds4/ds4_iq.cu`, `src/ds4/ds4_iq_cpu.cpp`, `src/ds4/ds4_pcie.cuh`, `src/hy4/hy4_kernels.cu`, `src/hy4/hy4_model.cu`):
   - Enables `gfx103x` `wall_clock64()` timer support, enlarged `maya::prefill::mmq` (`kMmqCap=65536`, `dense_mmq`, `HY4_EXPERT_MMQ`, `HY4_DENSE_MMQ`), `IQ3_XXS` Q4X CPU conversion, Haswell AVX2 bit-exact `IQ4_XS` register-packed & fused `NT=1` `gate_up` CPU-lane rows (`v=4`), and FP16-out prompt GEMM / head widening (`HY4_PROMPT_F16`, `widen_rows_f16`, `widen_heads_f16`).

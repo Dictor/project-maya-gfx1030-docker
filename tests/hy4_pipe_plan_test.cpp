@@ -94,6 +94,15 @@ int main() {
         const int64_t tot_res = (int64_t) (bs3.s0 - 1) * bs3.n0 + (int64_t) (bs3.s1 - bs3.s0) * bs3.n1 +
                                 (int64_t) (nL - bs3.s1) * bs3.n2;
         CHECK(tot_res >= greedy_res);   // Reclaimed stage_b0 + per-GPU fill yields >= greedy VRAM experts!
+        // Stage-1-bottlenecked case (live Unraid RX 6950 XT x4 + 2x W6800 x16): even when s0=4 (369/512) has slightly
+        // more total VRAM experts than s0=3 (512/512), secondary stage cost + head_stream_mul=4.5 picks s0=3 (100% GPU0 VRAM)
+        hy4::BalancedSplit3 bs3_live = hy4::balanced_3gpu_pipe_split(
+            dense_b, exp_b, cost, is_dense, nExp,
+            /*free0=*/5.55, /*free1=*/27.60, /*free2=*/28.10, stage_b0,
+            /*cap=*/1.0, /*head_cost0=*/1.0, /*greedy_s0=*/4, /*greedy_s1=*/22, /*greedy_res=*/12874,
+            /*stream_w=*/1.2, /*head_stream_mul=*/4.5);
+        CHECK(bs3_live.ok);
+        CHECK(bs3_live.s0 == 3 && bs3_live.n0 == 512);
         // Under-provisioned trunk VRAM that cannot retain >= 98% of greedy_res is safely rejected
         hy4::BalancedSplit3 bs3_tight = hy4::balanced_3gpu_pipe_split(
             dense_b, exp_b, cost, is_dense, nExp,

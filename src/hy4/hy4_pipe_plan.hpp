@@ -213,11 +213,20 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
     const double greedy_stage0 = span_cost(0, greedy_s0, head_cost0, def_gn, head_stream_mul) +
                                  span_cost(greedy_s0, greedy_s1, 0.0, def_gn, 1.0);
     const double greedy_stage1 = span_cost(greedy_s1, nL, 0.0, def_gn, 1.0);
-    double best_max = std::max(greedy_stage0, greedy_stage1);
+    // Include 15% of the faster stage's cost so two candidates with equal bottleneck stage prefer eliminating
+    // slow-PCIe head GPU0 streaming (100% VRAM residency on GPU0) rather(than) tying on max(c0, c1) alone.
+    auto pipe_obj = [](double c0, double c1) {
+        return std::max(c0, c1) + 0.15 * std::min(c0, c1);
+    };
+    double best_obj = pipe_obj(greedy_stage0, greedy_stage1);
     int64_t best_res = greedy_res;
-    const int64_t min_res = (int64_t) std::floor(0.98 * (double) greedy_res);
+    const int64_t min_res_part = (int64_t) std::floor(0.98 * (double) greedy_res);
+    // When slow-PCIe head GPU0 (head_stream_mul > 1.5) achieves 100% VRAM residency (full0=1, zero x4 streaming),
+    // allow up to 5% total VRAM expert slack so ~1 GB of unused head-GPU slack never forces x4 bus streaming.
+    const int64_t min_res_full = (int64_t) std::floor((head_stream_mul > 1.5 ? 0.95 : 0.98) * (double) greedy_res);
 
     for (int full0 = 1; full0 >= 0; --full0) {
+        const int64_t min_res = full0 ? min_res_full : min_res_part;
         const double fb0 = free0 + (full0 && max_n == n_expert ? std::max(0.0, stage_bytes0) : 0.0);
         for (int s0 = 1; s0 < nL - 1; ++s0) {
             int n0 = 0, m0 = 0;
@@ -234,15 +243,15 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
                 const double c0 = span_cost(0, s0, head_cost0, n0, head_stream_mul) +
                                   span_cost(s0, s1, 0.0, n1, 1.0);
                 const double c1 = span_cost(s1, nL, 0.0, n2, 1.0);
-                const double mx = std::max(c0, c1);
-                if (mx < best_max - 1e-6 || (std::fabs(mx - best_max) <= 1e-6 && tot_res > best_res)) {
+                const double obj = pipe_obj(c0, c1);
+                if (obj < best_obj - 1e-6 || (std::fabs(obj - best_obj) <= 1e-6 && tot_res > best_res)) {
                     best.ok = true;
                     best.s0 = s0;
                     best.s1 = s1;
                     best.n0 = n0;
                     best.n1 = n1;
                     best.n2 = n2;
-                    best_max = mx;
+                    best_obj = obj;
                     best_res = tot_res;
                 }
             }

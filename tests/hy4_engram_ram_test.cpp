@@ -32,6 +32,8 @@ int main() {
     CHECK(hy4::parse_engram_ram_mode("2") == hy4::kEgRamLock);
     CHECK(hy4::parse_engram_ram_mode("lock") == hy4::kEgRamLock);
     CHECK(hy4::parse_engram_ram_mode("MLOCK") == hy4::kEgRamLock);
+    CHECK(hy4::parse_engram_ram_mode("auto") == hy4::kEgRamAuto);
+    CHECK(hy4::parse_engram_ram_mode(" AUTO ") == hy4::kEgRamAuto);
 
     CHECK(hy4::parse_engram_ram_mode(nullptr) == -1);
     CHECK(hy4::parse_engram_ram_mode("") == -1);
@@ -44,10 +46,13 @@ int main() {
     CHECK(hy4::resolve_engram_ram_mode(-1, "invalid") == hy4::kEgRamOff);
     CHECK(hy4::resolve_engram_ram_mode(-1, "1") == hy4::kEgRamOn);
     CHECK(hy4::resolve_engram_ram_mode(-1, "lock") == hy4::kEgRamLock);
+    CHECK(hy4::resolve_engram_ram_mode(-1, "auto") == hy4::kEgRamAuto);
     CHECK(hy4::resolve_engram_ram_mode(hy4::kEgRamOff, "lock") == hy4::kEgRamOff);
     CHECK(hy4::resolve_engram_ram_mode(hy4::kEgRamLock, "0") == hy4::kEgRamLock);
+    CHECK(hy4::resolve_engram_ram_mode(hy4::kEgRamAuto, "0") == hy4::kEgRamAuto);
+    CHECK(hy4::resolve_ram_mode(hy4::kEgRamAuto, nullptr) == hy4::kEgRamOn);
 
-    // 3. check_engram_ram_budget
+    // 3. check_engram_ram_budget & compute_auto_engram_ram_bytes
     std::string note;
     const uint64_t GiB = uint64_t{1} << 30;
     CHECK(hy4::check_engram_ram_budget(60 * GiB, 70 * GiB, 4.0, false, note));
@@ -58,6 +63,24 @@ int main() {
 
     CHECK(hy4::check_engram_ram_budget(60 * GiB, 63 * GiB, 4.0, true, note));
     CHECK(hy4::check_engram_ram_budget(60 * GiB, 0, 4.0, false, note));
+
+    {
+        bool load_extra = false;
+        // Full fit: 59 GiB Engram + 1 GiB tok_embd within 76 GiB avail - 14 GiB headroom = 62 GiB budget
+        CHECK(hy4::compute_auto_engram_ram_bytes(59 * GiB, 1 * GiB, 76 * GiB, 14.0, false, load_extra) == 59 * GiB);
+        CHECK(load_extra);
+        // Partial fit on 110 GiB host after PStream (57 GiB avail - 14 GiB headroom = 43 GiB budget -> 1 GiB extra + 42 GiB Engram)
+        const uint64_t part = hy4::compute_auto_engram_ram_bytes(59 * GiB, 1 * GiB, 57 * GiB, 14.0, false, load_extra);
+        CHECK(load_extra);
+        CHECK(part == 42 * GiB);
+        CHECK((part % (uint64_t{4} << 20)) == 0);
+        // Tight RAM: 16 GiB avail - 14 GiB headroom = 2 GiB (< 4 GiB min_part, but fits 1 GiB extra)
+        CHECK(hy4::compute_auto_engram_ram_bytes(59 * GiB, 1 * GiB, 16 * GiB, 14.0, false, load_extra) == 0);
+        CHECK(load_extra);
+        // Very tight RAM: 10 GiB avail - 14 GiB headroom -> 0
+        CHECK(hy4::compute_auto_engram_ram_bytes(59 * GiB, 1 * GiB, 10 * GiB, 14.0, false, load_extra) == 0);
+        CHECK(!load_extra);
+    }
 
     // 4. load_range_to_ram over non-page-aligned offset & >16 MiB (multiple 4 MiB pread chunks)
     const size_t total_size = size_t{19} * 1024 * 1024 + 54321;

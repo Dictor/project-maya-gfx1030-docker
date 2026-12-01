@@ -943,9 +943,11 @@ struct Model::Impl {
     const Tensor* tok_tensor = nullptr;
     int tok_type = -1;
     size_t tok_ld = 0;
-    const uint8_t* eg_table = nullptr;   // (host: the Engram table's F8 rows)
+    const uint8_t* eg_table = nullptr;   // (host: the Engram table's F8 rows - full RAM buf or file mmap)
     const Tensor* eg_tensor = nullptr;
     size_t eg_bytes = 0;
+    size_t eg_ram_bytes = 0;             // (prefix bytes [0, eg_ram_bytes) resident in eg_ram_buf)
+    std::atomic<bool> eg_tail_warm{false};
     std::string eg_scale_path;
     size_t eg_scale_bytes = 0, eg_scale_map_bytes = 0;
     AnonBuf eg_ram_buf, eg_scale_ram_buf, tok_ram_buf, lane_ram_buf;
@@ -956,12 +958,22 @@ struct Model::Impl {
         return e != nullptr && std::atoi(e) != 0;
     }
     std::thread eg_populator;            // (its pages mapped in the background)
-    void start_eg_populator() {
+    void start_eg_populator(size_t start_off = 0) {
+        if (o.trial || eg_table == nullptr || eg_bytes <= start_off || eg_populator.joinable()) return;
         const char* ep = std::getenv("HY4_EG_POPULATE");
-        if (!(ep && std::atoi(ep) != 0) || eg_table == nullptr || eg_bytes == 0 || eg_populator.joinable()) return;
-        eg_populator = std::thread([this] {
+        const int ep_mode = hy4::parse_engram_ram_mode(ep);
+        const size_t rem = eg_bytes - start_off;
+        bool go = (ep != nullptr && std::atoi(ep) != 0) || ep_mode == kEgRamOn || ep_mode == kEgRamLock;
+        if (!go && ep_mode == kEgRamAuto) {
+            const uint64_t avail = mm3::os::ram_avail();
+            const uint64_t keep = uint64_t{4} << 30;
+            go = (avail > keep && rem <= avail - keep);
+        }
+        if (!go) return;
+        eg_populator = std::thread([this, start_off, rem] {
             lower_this_thread();   // (below the engine's own threads: Linux nice 10, Windows below normal)
-            (void) mm3::os::populate_mapped(eg_table, eg_bytes, placer_stop);
+            (void) mm3::os::populate_mapped(eg_table + start_off, rem, placer_stop);
+            if (!placer_stop.load(std::memory_order_relaxed)) eg_tail_warm.store(true, std::memory_order_relaxed);
         });
     }
     int ring = 0;
@@ -2850,7 +2862,7 @@ struct Model::Impl {
                 }
                 double head_mul = (!free0.empty() && free0.size() >= 3 &&
                                    free0[0] < 0.75 * std::min(free0[1], free0[2]))
-                                      ? 3.0
+                                      ? 4.5
                                       : 1.0;
                 if (const char* hm_env = std::getenv("HY4_PIPE_HEAD_STREAM_MUL")) {
                     if (*hm_env) head_mul = std::max(0.1, std::atof(hm_env));
@@ -5135,43 +5147,60 @@ struct Model::Impl {
                 info.push_back(vb);
             }
         }
-        if (pk.eg.modules > 0 && eg_tensor != nullptr && eg_ram_mode > kEgRamOff) {
-            // Sequential Engram (+ row scales + token_embd) load runs only after GPU layers & vision finish
-            // so disk reads never contend with trunk weight loading, and n_partial is known.
+        if (pk.eg.modules > 0 && eg_tensor != nullptr && eg_ram_mode > kEgRamOff && !o.trial) {
+            // Sequential Engram (+ row scales + token_embd) load runs only after GPU layers, PStream & vision finish
+            // so disk reads never contend with trunk weight loading, and exact post-PStream RAM availability is known.
             if (n_partial == 0) {
                 for (size_t i = 0; i < pk.map.size(); ++i) {
                     if (pk.map[i] && pk.map_bytes[i] > 0 && pk.files[i].find("mmproj") == std::string::npos)
                         mm3::os::drop_mapped(pk.map[i], pk.map_bytes[i]);
                 }
             }
-            const uint64_t need_bytes = (uint64_t) eg_bytes + (uint64_t) eg_scale_bytes +
-                                        (tok_tensor ? (uint64_t) tok_tensor->bytes : 0);
-            double headroom_gb = 4.0;
+            const uint64_t extra_bytes = (uint64_t) eg_scale_bytes + (tok_tensor ? (uint64_t) tok_tensor->bytes : 0);
+            const uint64_t need_bytes = (uint64_t) eg_bytes + extra_bytes;
+            double headroom_gb = (eg_ram_mode == kEgRamAuto) ? 14.0 : 4.0;
             if (const char* hg2 = std::getenv("HY4_EG_RAM_HEADROOM_GB")) headroom_gb = std::atof(hg2);
             const char* ef = std::getenv("HY4_EG_RAM_FORCE");
             const bool force_ram = (ef != nullptr && std::atoi(ef) != 0);
             const uint64_t avail_ram = mm3::os::ram_avail();
             std::string ram_note;
-            if (!check_engram_ram_budget(need_bytes, avail_ram, headroom_gb, force_ram, ram_note)) {
-                info.push_back("NOTE Engram RAM skipped (" + ram_note + ") - staying on disk mmap");
+            uint64_t target_eg_bytes = 0;
+            bool load_extra = true;
+            if (eg_ram_mode == kEgRamAuto) {
+                target_eg_bytes = compute_auto_engram_ram_bytes((uint64_t) eg_bytes, extra_bytes, avail_ram,
+                                                                headroom_gb, force_ram, load_extra);
+            } else if (check_engram_ram_budget(need_bytes, avail_ram, headroom_gb, force_ram, ram_note)) {
+                target_eg_bytes = (uint64_t) eg_bytes;
+            }
+            if (target_eg_bytes == 0 && !(eg_ram_mode == kEgRamAuto && load_extra)) {
+                if (eg_ram_mode != kEgRamAuto && !ram_note.empty())
+                    info.push_back("NOTE Engram RAM skipped (" + ram_note + ") - staying on disk mmap");
                 push_eg_disk_info();
-                start_eg_populator();
+                start_eg_populator(0);
             } else {
                 const bool want_lock = (eg_ram_mode == kEgRamLock);
                 double t_eg = 0.0, t_s = 0.0, t_tok = 0.0;
                 std::string eg_note, s_note, tok_note;
-                if (!load_range_to_ram(pk.file_path(eg_tensor->file), eg_tensor->off, eg_bytes, eg_table,
-                                       want_lock, eg_ram_buf, "Engram", eg_note, &t_eg)) {
+                bool eg_ok = true;
+                if (target_eg_bytes > 0) {
+                    eg_ok = load_range_to_ram(pk.file_path(eg_tensor->file), eg_tensor->off, (size_t) target_eg_bytes,
+                                              eg_table, want_lock, eg_ram_buf, "Engram", eg_note, &t_eg);
+                }
+                if (!eg_ok) {
                     info.push_back("NOTE Engram RAM load failed (" + eg_note + ") - staying on disk mmap");
                     push_eg_disk_info();
-                    start_eg_populator();
+                    start_eg_populator(0);
                 } else {
-                    eg_table = eg_ram_buf.ptr;
+                    eg_ram_bytes = (size_t) target_eg_bytes;
+                    if (eg_ram_bytes == eg_bytes && eg_ram_buf.ptr != nullptr) {
+                        eg_table = eg_ram_buf.ptr;
+                        eg_tail_warm.store(true, std::memory_order_relaxed);
+                    }
                     if (!eg_note.empty()) info.push_back("NOTE Engram RAM: " + eg_note);
-                    uint64_t total_loaded = eg_bytes;
+                    uint64_t total_loaded = target_eg_bytes;
                     double total_t = t_eg;
                     bool scale_in_ram = false;
-                    if (eg_scale != nullptr && eg_scale_bytes > 0) {
+                    if (load_extra && eg_scale != nullptr && eg_scale_bytes > 0) {
                         const uint8_t* orig_scale = eg_scale;
                         if (load_range_to_ram(eg_scale_path, 0, eg_scale_bytes, orig_scale, want_lock,
                                               eg_scale_ram_buf, "engram_scales", s_note, &t_s)) {
@@ -5186,7 +5215,7 @@ struct Model::Impl {
                         }
                     }
                     bool tok_in_ram = false;
-                    if (tok_tensor != nullptr && tok_tensor->bytes > 0) {
+                    if (load_extra && tok_tensor != nullptr && tok_tensor->bytes > 0) {
                         if (load_range_to_ram(pk.file_path(tok_tensor->file), tok_tensor->off,
                                               (size_t) tok_tensor->bytes, tok_embd, want_lock, tok_ram_buf,
                                               "token_embd", tok_note, &t_tok)) {
@@ -5199,17 +5228,23 @@ struct Model::Impl {
                             info.push_back("NOTE token_embd RAM load failed (" + tok_note + ") - keeping disk mmap");
                         }
                     }
-                    char ebuf[384];
+                    if (eg_ram_bytes < eg_bytes) start_eg_populator(eg_ram_bytes);
+                    char ebuf[440];
+                    const double pct = eg_bytes > 0 ? 100.0 * (double) eg_ram_bytes / (double) eg_bytes : 0.0;
                     std::snprintf(ebuf, sizeof ebuf,
-                                  "INFO Engram: %d layers, %.2f GB resident in anonymous RAM%s (loaded in %.1f s, "
-                                  "%.0f MB/s; token_embd %s, row scales %s; norm eps %.9g; HY4_EG_RAM=0 for disk mmap)",
-                                  pk.eg.modules, (double) total_loaded / 1e9, eg_ram_buf.locked ? " [mlocked]" : "",
-                                  total_t, ((double) total_loaded / 1e6) / std::max(1e-6, total_t),
+                                  "INFO Engram: %d layers, %.2f / %.2f GB (%.0f%%) in anonymous RAM%s (%.2f GB total loaded "
+                                  "in %.1f s, %.0f MB/s; tail %s, token_embd %s, row scales %s; norm eps %.9g)",
+                                  pk.eg.modules, (double) eg_ram_bytes / 1e9, (double) eg_bytes / 1e9, pct,
+                                  eg_ram_buf.locked ? " [mlocked]" : "", (double) total_loaded / 1e9, total_t,
+                                  ((double) total_loaded / 1e6) / std::max(1e-6, total_t),
+                                  eg_ram_bytes == eg_bytes ? "none" : (eg_populator.joinable() ? "page-cache warmup" : "disk mmap"),
                                   tok_in_ram ? "in RAM" : "disk", scale_in_ram ? "in RAM" : (eg_scale ? "disk" : "none"),
                                   (double) eg_eps);
                     info.push_back(ebuf);
                 }
             }
+        } else if (pk.eg.modules > 0 && eg_tensor != nullptr && eg_ram_mode > kEgRamOff && o.trial) {
+            push_eg_disk_info();
         }
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
         // AMD under Windows: the load's legacy-stream work (the counters' and the indexer pools' cudaMemset) finished
@@ -7007,8 +7042,7 @@ struct Model::Impl {
             const size_t k = pg.comp;
             const int b = (int) (k & 1);
             if (!ps_issue_gpu((size_t) l.gpu, err)) return false;
-            CK(cudaStreamWaitEvent(gp.s, pg.dma[b], 0));
-            if (!experts_sets(l, gp, T, err, l.ps_map[(size_t) p], pg.buf[b], n, true)) return false;
+            if (!experts_sets(l, gp, T, err, l.ps_map[(size_t) p], pg.buf[b], n, true, pg.dma[b])) return false;
             CK(cudaEventRecord(pg.done[b], gp.s));
             pg.done_rec[b] = true;
             ++pg.comp;
@@ -7898,12 +7932,13 @@ struct Model::Impl {
         return true;
     }
     bool experts_sets(Layer& l, Gpu& gp, int T, std::string& err, const int* slot, const uint8_t* wbase = nullptr,
-                      int n_slots = -1, bool accumulate = false) {
+                      int n_slots = -1, bool accumulate = false, cudaEvent_t wait_wbase = nullptr) {
         const int lat = g.n_lat, nu = g.n_used, ne = slot ? (n_slots >= 0 ? n_slots : l.n_res) : g.n_expert;
         cudaStream_t s = gp.s;
         part0(gp);
         k::moe_sort(gp.ids, T, nu, g.n_expert, gp.bounds, gp.stok, gp.srow, s, slot, nullptr, ne);
         if (ne == 0) {   // (no expert of the set here: the zeros, or nothing to add)
+            if (wait_wbase) CK(cudaStreamWaitEvent(s, wait_wbase, 0));
             if (!accumulate) k::moe_combine(gp.sy, gp.srow, gp.rw, T, nu, lat, gp.latout, s);
             return true;
         }
@@ -7915,6 +7950,11 @@ struct Model::Impl {
         }
         CK(cudaMemcpyAsync(b, gp.bounds, sizeof(int) * (ne + 1), cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
+        if (wait_wbase) CK(cudaStreamWaitEvent(s, wait_wbase, 0));
+        if (b[(size_t) ne] == 0 && accumulate) {
+            part(gp, "experts: sort", T);
+            return true;
+        }
         int max_rows = 0;
         for (int e = 0; e < ne; ++e) max_rows = std::max(max_rows, b[(size_t) e + 1] - b[(size_t) e]);
         part(gp, "experts: sort", T);
@@ -8500,23 +8540,39 @@ struct Model::Impl {
         return ok;
     }
 
+    uint8_t* eg_buf_of(int slot) const { return slot == 2 ? pp.eg3 : (slot == 1 ? pp.eg2 : h_eg); }
+    float* valid_buf_of(int slot) const { return slot == 2 ? pp.valid3 : (slot == 1 ? pp.valid2 : h_valid); }
+    float* egs_buf_of(int slot) const { return slot == 2 ? pp.egs3 : (slot == 1 ? pp.egs2 : h_egs); }
+    bool eg_mod_all_warm(int e) const {
+        if (eg_ram_bytes >= eg_bytes || eg_tail_warm.load(std::memory_order_relaxed)) return true;
+        if (eg_ram_bytes == 0) return false;
+        const Engram& eg = pk.eg;
+        const int cols = eg.cols();
+        const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
+        const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
+        uint64_t end_row = 0;
+        for (int c = 0; c < cols; ++c) end_row = std::max(end_row, offs[c] + primes[c]);
+        return end_row * (uint64_t) eg.head_dim <= (uint64_t) eg_ram_bytes;
+    }
+
     // the Engram rows of the window's tokens for module e -> h_eg's part e; valid -> h_valid
-    void engram_gather(int e, int T, int64_t p0) {
-        for (int t = 0; t < T; ++t) engram_row(e, t, p0);
+    void engram_gather(int e, int T, int64_t p0, int wslot = -1) {
+        for (int t = 0; t < T; ++t) engram_row(e, t, p0, wslot);
     }
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
-    void engram_row(int e, int t, int64_t p0) {
+    void engram_row(int e, int t, int64_t p0, int wslot = -1) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
         const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
         const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
-        // (HY4_PP: a pipelined chunk's lookups into its Engram set - eg_wslot 1: pp.eg2's, an odd chunk's where
-        //  stage 1 holds Engram layers; 0 as before)
-        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
-        float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
-        float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        const int ws = wslot >= 0 ? wslot : eg_wslot;
+        uint8_t* dst = eg_buf_of(ws) + (size_t) e * Tc * cols * hd;
+        float* const v_dst = valid_buf_of(ws);
+        float* const s_dst = egs_buf_of(ws);
+        const uint8_t* const ram_ptr = eg_ram_buf.ptr;
+        const uint64_t ram_lim = ram_ptr ? (uint64_t) eg_ram_bytes : 0;
         auto cid = [&](int t) -> int64_t {
             return t < 0 || t >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) t];
         };
@@ -8536,7 +8592,9 @@ struct Model::Impl {
                 for (int h = 0; h < eg.heads; ++h) {
                     const int col = (oo - 1) * eg.heads + h;
                     const uint64_t row = rolling % primes[col] + offs[col];
-                    std::memcpy(dst + ((size_t) t * cols + col) * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
+                    const uint64_t byte_off = row * (uint64_t) hd;
+                    const uint8_t* src_row = (byte_off + (uint64_t) hd <= ram_lim) ? (ram_ptr + byte_off) : (eg_table + byte_off);
+                    std::memcpy(dst + ((size_t) t * cols + col) * hd, src_row, (size_t) hd);
                     float sc = 1.0f;
                     if (eg_scale != nullptr) {
                         uint16_t sb;
@@ -8549,7 +8607,7 @@ struct Model::Impl {
                         const int64_t rec[4] = {e, p, col, (int64_t) row};
                         std::fwrite(rec, 8, 4, eg_dump);
                         std::fwrite(&sc, 4, 1, eg_dump);
-                        std::fwrite(eg_table + row * (uint64_t) hd, 1, (size_t) hd, eg_dump);
+                        std::fwrite(src_row, 1, (size_t) hd, eg_dump);
                     }
                 }
             }
@@ -8567,8 +8625,10 @@ struct Model::Impl {
     // (module e's rows of token t of the window at p0: their pages asked for)
     void engram_willneed_one(int e, int t, int64_t p0) {
 #if !defined(_WIN32)
+        if (eg_mod_all_warm(e)) return;
         const Engram& eg = pk.eg;
         const int n = eg.ngram, hd = eg.head_dim;
+        const uint64_t ram_lim = eg_ram_buf.ptr ? (uint64_t) eg_ram_bytes : 0;
         auto cid = [&](int tk) -> int64_t {
             return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
         };
@@ -8589,7 +8649,9 @@ struct Model::Impl {
             for (int h = 0; h < eg.heads; ++h) {
                 const int col = (oo - 1) * eg.heads + h;
                 const uint64_t row = rolling % primes[col] + offs[col];
-                const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) hd), b = a & ~(uintptr_t) 4095;
+                const uint64_t byte_off = row * (uint64_t) hd;
+                if (byte_off + (uint64_t) hd <= ram_lim) continue;
+                const uintptr_t a = (uintptr_t) (eg_table + byte_off), b = a & ~(uintptr_t) 4095;
                 (void) madvise((void*) b, (a - b) + (size_t) hd, MADV_WILLNEED);
             }
         }
@@ -8598,9 +8660,13 @@ struct Model::Impl {
 #endif
     }
     void engram_willneed(int T, int64_t p0) {
-        if (!eg_willneed_on() || eg_table == nullptr) return;
-        for (int e = 0; e < pk.eg.modules; ++e)
+        if (!eg_willneed_on() || eg_table == nullptr || eg_ram_bytes >= eg_bytes ||
+            eg_tail_warm.load(std::memory_order_relaxed))
+            return;
+        for (int e = 0; e < pk.eg.modules; ++e) {
+            if (eg_mod_all_warm(e)) continue;
             for (int t = 0; t < T; ++t) engram_willneed_one(e, t, p0);
+        }
     }
     std::unique_ptr<Crew> eg_crew;   // (the Engram lookups' threads)
     // A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue
@@ -8643,11 +8709,11 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evg, 0));
         }
         const cudaStream_t se = ge.s;
-        // (HY4_PP: the calling stage's chunk's Engram set - pp.eg2's for shost().eg_slot 1; else as before)
-        const bool e2 = shost().eg_slot != 0;
-        const uint8_t* const r_eg = e2 ? pp.eg2 : h_eg;
-        const float* const r_valid = e2 ? pp.valid2 : h_valid;
-        const float* const r_egs = e2 ? pp.egs2 : h_egs;
+        // (HY4_PP: the calling stage's chunk's Engram set - 0..2 via eg_buf_of(shost().eg_slot))
+        const int es = shost().eg_slot;
+        const uint8_t* const r_eg = eg_buf_of(es);
+        const float* const r_valid = valid_buf_of(es);
+        const float* const r_egs = egs_buf_of(es);
         CK(cudaMemcpyAsync(gp.eg_rows, r_eg + ((size_t) l.eg * Tc + (size_t) r0) * cols * hd, (size_t) T * cols * hd,
                            cudaMemcpyHostToDevice, se));
         CK(cudaMemcpyAsync(gp.eg_valid, r_valid + r0, sizeof(float) * T, cudaMemcpyHostToDevice, se));
@@ -9611,7 +9677,8 @@ struct Model::Impl {
                 const int nt = eg_crew->size();
                 // (a prompt chunk's rows' pages asked for first, by every lookup thread its share - the reads side by
                 //  side, not 8 at a time: a 22K prompt with the table's pages cold 695 -> 9xx tok/s on a V100 + NVMe)
-                if (eg_willneed_on() && eg_table != nullptr) {
+                if (eg_willneed_on() && eg_table != nullptr && eg_ram_bytes < eg_bytes &&
+                    !eg_tail_warm.load(std::memory_order_relaxed)) {
                     eg_crew->start([&](int w) {
                         for (int i = w; i < n_look; i += nt) engram_willneed_one(i / T, i % T, p0);
                     });
@@ -9832,6 +9899,7 @@ struct Model::Impl {
     // interleaving of the two GPUs changes - so the same bits.  HY4_PP unset, or a gate false: the serial loop.
     struct Pp {
         bool on = false, eg_two = false, host_hop = false;
+        int eg_slots = 1;                // (3 when Engram is present so chunk k+1 preps while k and k-1 run on GPUs)
         unsigned said = 0;               // (the serial loop's reasons already noted on stderr, a bit each - pp_note)
         int g0_head = -1, g0 = -1, g1 = -1; // (stage 0 first GPU [=head_gpu], stage 0 tail GPU, stage 1 GPU)
         size_t split = 0;                // (L[split]: stage 1's first layer)
@@ -9841,8 +9909,10 @@ struct Model::Impl {
         size_t hx_b = 0, host_b = 0;     // (its bytes; the pinned bytes PP added)
         int* pos[3] = {nullptr, nullptr, nullptr};
         int* cpos = nullptr;
-        uint8_t* eg2 = nullptr;
+        uint8_t *eg2 = nullptr, *eg3 = nullptr;
         float *valid2 = nullptr, *egs2 = nullptr;
+        float *valid3 = nullptr, *egs3 = nullptr;
+        std::unique_ptr<Crew> prep_crew;
         std::vector<void*> pinned;       // (PP's own pinned buffers, freed with the engine)
         cudaEvent_t ev_s0[2] = {}, ev_copied[2] = {}, ev_out[2] = {}, ev_head[2] = {};
         std::vector<int> cT;
@@ -9956,12 +10026,19 @@ struct Model::Impl {
             if (s0.h_pmap) pin(s1.h_pmap, sizeof(int) * g.n_expert);
             if (s0.h_stage) pin(s1.h_stage, stage_blob * kStage);
         }
+        pp.eg_slots = pk.eg.modules > 0 ? 3 : 1;
+        if (pp.eg_slots == 3) pp.eg_two = true;
         if (pp.eg_two) {
             const size_t egb = (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
                                std::max(1, pk.eg.head_dim);
             pin(pp.eg2, egb);
             pin(pp.valid2, sizeof(float) * Tc);
             if (h_egs) pin(pp.egs2, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
+            if (pp.eg_slots == 3) {
+                pin(pp.eg3, egb);
+                pin(pp.valid3, sizeof(float) * Tc);
+                if (h_egs) pin(pp.egs3, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
+            }
         }
         if (pp.host_hop) {
             for (int j = 0; j < 2; ++j) {
@@ -10016,9 +10093,12 @@ struct Model::Impl {
                     *e = nullptr;
                 }
         pp.pos[0] = pp.pos[1] = pp.pos[2] = pp.cpos = nullptr;
-        pp.eg2 = nullptr;
+        pp.eg2 = pp.eg3 = nullptr;
         pp.valid2 = pp.egs2 = nullptr;
+        pp.valid3 = pp.egs3 = nullptr;
         pp.eg_two = false;
+        pp.eg_slots = 1;
+        pp.prep_crew.reset();
         if (sh[1].h_pmap2) cudaFreeHost(sh[1].h_pmap2);   // (HY4_STREAM_PIPE's, made at its first use)
         sh[1] = StageHost();
     }
@@ -10113,13 +10193,54 @@ struct Model::Impl {
         }
         pp.cv.notify_all();
     }
+    bool pp_prep_chunk(const int* ids, int T, int64_t p0, int slot, int* hp, double& eg_ms_out, std::string& err) {
+        const int E = g.n_embd;
+        float* const hx_dst = h_x + (size_t) slot * Tc * E;
+        for (int t = 0; t < T; ++t) {
+            const int id = ids[t];
+            if (id < 0 || id >= g.n_vocab) {
+                err = "token id " + std::to_string(id) + " outside the vocabulary";
+                return false;
+            }
+            const uint8_t* row = tok_embd + (size_t) id * tok_ld;
+            tok_row(tok_type, row, E, hx_dst + (size_t) t * E);
+        }
+        const double te = now_s();
+        const int n_look = pk.eg.modules * T;
+        const int ws = pp.eg_slots == 3 ? slot : 0;
+        if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL") && eg_crew) {
+            const int nt = eg_crew->size();
+            if (eg_willneed_on() && eg_table != nullptr && eg_ram_bytes < eg_bytes &&
+                !eg_tail_warm.load(std::memory_order_relaxed)) {
+                eg_crew->start([&](int w) {
+                    for (int i = w; i < n_look; i += nt) engram_willneed_one(i / T, i % T, p0);
+                });
+                eg_crew->wait();
+            }
+            eg_crew->start([&](int w) {
+                for (int i = w; i < n_look; i += nt) engram_row(i / T, i % T, p0, ws);
+            });
+            eg_crew->wait();
+        } else {
+            if (T <= W) engram_willneed(T, p0);
+            for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0, ws);
+        }
+        eg_ms_out = (now_s() - te) * 1e3;
+        for (int t = 0; t < T; ++t) {
+            const int64_t p = p0 + t;
+            hp[t] = (int) p;
+            hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
+            hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
+        }
+        return true;
+    }
     // (HY4_PP: stage s's layers of chunk k, on its GPU's stream - window_run()'s layer loop for them, the entry hop
     //  the caller's)
     bool pp_layers(int s, int k, std::string& err) {
         const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
         const int64_t p0 = pp.cp0[(size_t) k];
         int cur = s ? pp.g1 : pp.g0_head;
-        sh[s].eg_slot = pp.eg_two ? (k & 1) : 0;
+        sh[s].eg_slot = pp.eg_slots == 3 ? (k % 3) : (pp.eg_two ? (k & 1) : 0);
         const size_t a = s ? pp.split : 0, b = s ? L.size() : pp.split;
         for (size_t i = a; i < b; ++i) {
             Layer& l = L[i];
@@ -10263,22 +10384,89 @@ struct Model::Impl {
         Gpu& g0h = G[(size_t) pp.g0_head];
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& hg = G[(size_t) head_gpu];
+        const char* ap_env = std::getenv("HY4_PP_ASYNC_PREP");
+        const bool async_prep = (hc >= 3 && imgs.empty() && !(ap_env && *ap_env == '0'));
+        if (async_prep) {
+            if (!fetch_sync_slots(err)) {
+                pp_live.store(false);
+                return false;
+            }
+            if (!pp.prep_crew) pp.prep_crew = std::make_unique<Crew>(1);
+            if (!eg_crew && pk.eg.modules * Tc >= 8 && !std::getenv("HY4_EG_SERIAL"))
+                eg_crew = std::make_unique<Crew>(8);
+        }
+        bool prep_inflight = false, prep_ok = true;
+        double prep_ms = 0.0;
+        std::string prep_err;
+        if (async_prep && N > 0) {
+            if (!pp_prep_chunk(ids + off[0], cT[0], cp0[0], 0, pp.pos[0], prep_ms, err)) {
+                pp_live.store(false);
+                return false;
+            }
+            st.engram_ms += prep_ms;
+        }
         auto stage0 = [&](int k) -> bool {
             const int T = cT[(size_t) k];
-            CK(cudaSetDevice(ga.dev));
-            if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
-            if (k >= 2 && pp.eg_two) CK(cudaEventSynchronize(pp.ev_out[k & 1]));
-            eg_wslot = pp.eg_two ? (k & 1) : 0;
-            if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % 3])) return false;
-            if (!pp.host_hop && k >= 1) {
-                if (!pp_wait(pp.copied, k - 1)) return false;
+            if (async_prep) {
+                if (prep_inflight) {
+                    pp.prep_crew->wait();
+                    prep_inflight = false;
+                    st.engram_ms += prep_ms;
+                    if (!prep_ok) {
+                        err = prep_err;
+                        return false;
+                    }
+                }
                 CK(cudaSetDevice(ga.dev));
-                CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
+                if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
+                if (ps.on) {
+                    for (size_t gi = 0; gi < ps.gpu.size(); ++gi) {
+                        if ((int) gi == pp.g1) continue;
+                        if (!ps_chunk_gpu(gi, T, err)) return false;
+                    }
+                }
+                if (!pp.host_hop && k >= 1) {
+                    if (!pp_wait(pp.copied, k - 1)) return false;
+                    CK(cudaSetDevice(ga.dev));
+                    CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
+                }
+                CK(cudaSetDevice(g0h.dev));
+                const int slot = k % 3;
+                CK(cudaMemcpyAsync(g0h.pos, pp.pos[slot], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
+                CK(cudaMemcpyAsync(g0h.cur, h_x + (size_t) slot * Tc * E, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
+                k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
+                if (k + 1 < N) {
+                    if (k >= 2 && pp.eg_slots == 3) {
+                        CK(cudaSetDevice(G[(size_t) pp.g1].dev));
+                        CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+                        CK(cudaSetDevice(g0h.dev));
+                    }
+                    const int nk = k + 1, nslot = nk % 3;
+                    prep_ok = true;
+                    prep_ms = 0.0;
+                    prep_err.clear();
+                    pp.prep_crew->start([&, nk, nslot](int) {
+                        prep_ok = pp_prep_chunk(ids + off[(size_t) nk], cT[(size_t) nk], cp0[(size_t) nk], nslot,
+                                                pp.pos[nslot], prep_ms, prep_err);
+                    });
+                    prep_inflight = true;
+                }
+            } else {
+                CK(cudaSetDevice(ga.dev));
+                if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
+                if (k >= 2 && pp.eg_two) CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+                eg_wslot = pp.eg_slots == 3 ? (k % 3) : (pp.eg_two ? (k & 1) : 0);
+                if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % 3])) return false;
+                if (!pp.host_hop && k >= 1) {
+                    if (!pp_wait(pp.copied, k - 1)) return false;
+                    CK(cudaSetDevice(ga.dev));
+                    CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
+                }
+                CK(cudaSetDevice(g0h.dev));
+                CK(cudaMemcpyAsync(g0h.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
+                CK(cudaMemcpyAsync(g0h.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
+                k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
             }
-            CK(cudaSetDevice(g0h.dev));
-            CK(cudaMemcpyAsync(g0h.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
-            CK(cudaMemcpyAsync(g0h.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
-            k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
             if (!pp_layers(0, k, err)) return false;
             CK(cudaSetDevice(ga.dev));
             if (pp.host_hop) {
@@ -10341,6 +10529,10 @@ struct Model::Impl {
             return true;
         };
         bool ok = run();
+        if (prep_inflight) {
+            pp.prep_crew->wait();
+            prep_inflight = false;
+        }
         if (!ok) pp_failed(err);
         {
             std::unique_lock<std::mutex> lk(pp.mu);

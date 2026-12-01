@@ -1,4 +1,4 @@
-# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.1.84.3`)
+# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.1.84.4`)
 
 AMD RDNA2 (`gfx1030`: **Dual Radeon PRO W6800 32 GB × 2 + RX 6950 XT 16 GB** / RX 6800 / 6900 / PRO V620) 및 **AVX2-only 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~100 GiB RAM, THP `[always]`, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 `TP=2 + CPU-lane + 6950 XT Head/MTP` 구성으로 최적화해 실행하는 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
 

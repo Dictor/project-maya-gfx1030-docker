@@ -5,35 +5,38 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.1.84</code> GLM-5.3 intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.1.84</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.4</code> (also tagged <code>:1.1.84.4</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.6</code> (also tagged <code>:1.1.84.6</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
 
-This fork builds on upstream **[Project Maya](https://github.com/mw00/project-maya)** (`v1.1.84`, created by Peasant Smith [@mw00](https://github.com/mw00) and co-maintained with [@needmorevram](https://github.com/needmorevram)) to add RDNA2 (`gfx1030`) optimizations and deployment support for **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**, including **`TP=2 + CPU-lane + 6950 XT Head/MTP`** on **2× Radeon PRO W6800 32 GB + 1× RX 6950 XT 16 GB** with NVMe SSDs and AVX2-only host CPUs (e.g. Haswell Xeon without AVX-512). Upstream `v1.1.84` **GLM-5.3** code is kept unmodified in this release.
+This fork builds on upstream **[Project Maya](https://github.com/mw00/project-maya)** (`v1.1.84`, created by Peasant Smith [@mw00](https://github.com/mw00) and co-maintained with [@needmorevram](https://github.com/needmorevram)) to add RDNA2 (`gfx1030`) GPU kernel, multi-GPU pipeline, memory-hierarchy, and AVX2 host optimizations for **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)** on **AMD Radeon RX 6950 XT 16 GB + 2× Radeon PRO W6800 32 GB** with NVMe SSDs and AVX2-only host CPUs (e.g. Haswell Xeon without AVX-512). Upstream `v1.1.84` **GLM-5.3** code is kept unmodified in this release.
 
-For full deployment instructions, Mode 3 environment knobs, and ready-to-run `docker run` commands, see [docs/DOCKER_GFX1030.md](docs/DOCKER_GFX1030.md). For full upstream documentation covering all models, see [docs/README.md](docs/README.md).
+- **Deployment & Unraid guide**: [docs/DOCKER_GFX1030.md](docs/DOCKER_GFX1030.md)
+- **Full RDNA2 (`gfx1030`) benchmark archive (34 runs across 8 milestones)**: [rdna2_benchmark/README.md](rdna2_benchmark/README.md)
+- **Upstream full documentation**: [docs/README.md](docs/README.md)
 
 ---
 
-## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.4`)
+## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.6`)
 
+- **Prompt scratch diet (`HY4_ATTN_SUB=512`) & MTP `Q4_K` quantization (`HY4_MTP_Q4K=1`)**:
+  - Unlocks `HY4_ATTN_SUB=512` across multi-GPU layer splits, `HY4_PP`, and `MTP` while keeping `--chunk 4096` for MoE batching, and skips redundant `wcache` allocation under `HY4_DENSE_MMQ=1` (~7.5–8.0 GB VRAM saved across 3 GPUs).
+  - Quantizes MTP routed experts and draft head to `Q4_K` (cached persistently in `/data/cache`) for ~1.6 GB extra VRAM headroom on `GPU 0` and faster draft steps.
 - **Hy4-Flash & DS4 RDNA2 (`gfx1030`) & AVX2 compute upgrades** (`src/ds4/ds4_iq.cu`, `src/ds4/ds4_iq_cpu.cpp`, `src/ds4/ds4_pcie.cuh`, `src/hy4/hy4_kernels.cu`, `src/hy4/hy4_model.cu`):
-  - Enables `gfx103x` `wall_clock64()` timer support, enlarged `maya::prefill::mmq` (`kMmqCap=65536`, `dense_mmq`, `HY4_EXPERT_MMQ`, `HY4_DENSE_MMQ`), `IQ3_XXS` Q4X CPU conversion, Haswell AVX2 bit-exact `IQ4_XS` register-packed & fused `NT=1` `gate_up` CPU-lane rows (`v=4`), and FP16-out prompt GEMM / head widening (`HY4_PROMPT_F16`, `widen_rows_f16`, `widen_heads_f16`).
-  - Ports RDNA2 `v_dot2_f32_f16` MLA attention (`HY4_ATTN_FDOT2` for both prompt and decode/MTP verify windows, `HY4_ATTN_64H` 2-WGP occupancy + full-chunk sub-batch launch coalescing `flush_fdot2`) and parallel HIP `moe_sort`.
-  - Tunes `lt_allowed` to avoid unnecessary `hipBLASLt` workspace allocation when FP16-out prompt GEMMs handle the path on `gfx103x`, and fixes `HY4_PROF=0` / boolean opt-in env flag parsing (`env_flag_on`).
-- **Multi-GPU `HY4_PP` + `HY4_PSTREAM` zero-copy pinned streaming & PCIe-aware 3-GPU placement** (`src/hy4/hy4_engram_ram.hpp`, `src/hy4/hy4_pipe_plan.hpp`, `src/hy4/hy4_lane.*`, `src/hy4/hy4_model.cu`):
-  - Extends `HY4_PP` to 3-GPU 2-stage pipelining (`Stage 0 = GPU 0 + GPU 1 + Head`, `Stage 1 = GPU 2`) with lent vision compatibility and host-staged hop fallback (`pp.host_hop`).
-  - Extends `HY4_PSTREAM=1` to multi-GPU per-device `PStreamGpu` (`HY4_PP` & `HY4_HOT` compatible, sharing pinned anonymous RAM blobs directly with the CPU lane without duplicate `HY4_LANE_RAM` allocation or `pp_lane_mu` host bounce copies) plus pinned `h_bounds` in `experts_sets`.
-  - Extends `HY4_PIPE_BALANCE=1` (`balanced_3gpu_pipe_split`) to keep a smaller/x4 head GPU (`GPU 0`) at 100% VRAM expert residency (zero PCIe x4 streaming) while filling trunk GPUs (`GPU 1`, `GPU 2`) to their full per-GPU capacities.
-  - Preserves `TP=2 + CPU-lane` (`HY4_TP_LANE=1`, `HY4_LANE_RAM=1`, `HY4_STREAM_PIPE=1`) and NVMe Engram defaults (`HY4_EG_RAM=0`).
-- **Unraid / Linux `gfx1030` Docker image & NVMe `TP=2` entrypoint** (`docker/Dockerfile.gfx1030`, `docker/entrypoint-gfx1030.sh`, `docs/DOCKER_GFX1030.md`):
-  - 2-stage Ubuntu 24.04 + TheRock ROCm 7 image building `maya-hy4`, `maya` (upstream `v1.1.84`), HIP & CPU-only `maya-vision`, and offline Hy4/GLM test binaries under `/opt/maya/tests/`.
-  - Enforces build-time `MAYA_PORTABLE=ON` AVX2 portability (`zmm == 0` on non-dispatched host objects), `gfx1030` RDNA2 ISA + `spill_vgpr_count == 0` checks on `ds4_iq.cu.o` and `hy4_kernels.cu.o`, and `ldd` 0-missing verification.
-  - `entrypoint-gfx1030.sh` configures NVMe-friendly + `TP=2` defaults (`HY4_EG_RAM=0`, `HY4_EG_POPULATE=0`, `HY4_LANE_RAM=1`, `HY4_LOAD_SEQ=0`, `HY4_STREAM_PIPE=1`, `HY4_TP_LANE=1` when `MAYA_HY4_TP > 1`), Mode 3 auto-indexing via `tools/hy4/pack_gguf.py`, and CLI mapping for `--tp`, `--main-gpu`, `--kv`, `--drafting`, `--chunk`, `--vision`, and slot cache env knobs.
+  - Native 1-cycle RDNA2 `__builtin_amdgcn_perm` (`v_perm_b32`) in `tab16` (`IQ4_XS` LUT) and `attn_fdot2` / `attn_fdot2_64h`, `PAIR=true` (`RW=2`, 16-lane sub-block alignment) decode GEMVs, short-head `mv_rows` (`k_b`/`v_b`), Infinity-Cache-sized (`4096`-row) stacked `gate|up` + slice-fused `set_moe_mmq` (eliminating intermediate `sh16` GDDR6 round-trips), Haswell `iq4xs_gu_avx2_2` 2-token CPU verify kernel, and `HY4_CPU_SMT=auto` sibling worker threads.
+  - GPU `row_top` zero-D2H greedy fast path (eliminates 2.4 MB FP32 logit PCIe transfers per step).
+- **True 3-Stage `HY4_PP` (`HY4_PP_3STAGE=1`) + Zero-Copy `HY4_PSTREAM` / `HY4_FETCH` + Auto Partial Engram RAM**:
+  - Upgrades `HY4_PP` to true 3-stage concurrent chunk pipelining (`Stage 0 = GPU 0 + Head`, `Stage 1 = GPU 1`, `Stage 2 = GPU 2`) with CU-ratio-aware `balanced_3gpu_pipe_split`, 4-slot async host prep, and non-blocking event hand-offs.
+  - Zero-copy shares `HY4_PSTREAM`'s pinned anonymous RAM buffers with both the CPU lane and `HY4_FETCH=auto` (`0 GB` extra RAM), plus online `HY4_HOT_ONLINE=64` mid-generation hot expert rebalancing and `HY4_EG_RAM=auto`.
+- **Unraid / Linux `gfx1030` Docker image & persistent `/data/cache` entrypoint** (`docker/Dockerfile.gfx1030`, `docker/entrypoint-gfx1030.sh`, `docs/DOCKER_GFX1030.md`):
+  - 2-stage Ubuntu 24.04 + TheRock ROCm 7 image with build-time `MAYA_PORTABLE=ON` (`zmm == 0`), `gfx1030` ISA + `spill_vgpr_count == 0` verification, and `ldd` 0-missing checks.
+  - Persists startup calibration (`HY4_DRAFT_FILE`, `HY4_Q4X_FILE`, `HY4_ROUTE_FILE`, `HY4_FETCH_FILE`, `MAYA_GLM_CPU_CAL`) and learned per-model `HY4_HOT_FILE` scores under `/data/cache` so container updates skip ~5-minute startup trials and preserve hot expert placement.
 
 ---
 
-## Build & Run
+## Credits & License
 
-See **[docs/DOCKER_GFX1030.md](docs/DOCKER_GFX1030.md)** for full build commands, Unraid `Hy4-Flash-Maya-L` (`TP=2 + CPU-lane + 6950 XT Head/MTP`) deployment configuration, environment variables, and offline verification tests.
+- **Upstream Project Maya**: Created and led by Peasant Smith ([@mw00](https://github.com/mw00)), co-maintained with [@needmorevram](https://github.com/needmorevram).
+- **Third-Party Foundations**: Built on [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) (`third_party/ggml/LICENSE`), started from [Strata](https://github.com/Niko1221/Strata), with EXL3 support following [exllamav3](https://github.com/turboderp-org/exllamav3) (`third_party/exllamav3/LICENSE`) and DFlash2 forward following [beellama.cpp](https://github.com/Anbeeld/beellama.cpp) (`third_party/beellama.cpp/LICENSE`).
+- **License**: Open source under the [MIT License](LICENSE); model-specific and bundled web/font notices in `LICENSE*`, `third_party/`, and `serve/web/` remain in effect.

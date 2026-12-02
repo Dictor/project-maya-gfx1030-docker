@@ -110,6 +110,20 @@ int main() {
             /*cap=*/1.0, /*head_cost0=*/1.0, /*greedy_s0=*/4, /*greedy_s1=*/22, greedy_res,
             /*stream_w=*/1.2, /*head_stream_mul=*/3.0);
         CHECK(!bs3_tight.ok);
+
+        // 3-Stage pipeline mode (reclaimed ~4.25 GB on GPU0 + ~2.5 GB on GPU1/2): GPU0 hosts 5 layers (0-4) at 512/512
+        // and GPU1 / GPU2 split the remaining 37 layers nearly evenly (18 vs 19) instead of loading GPU2 with 21+ layers.
+        hy4::PipePlan3 pp3 = hy4::pipe_plan3({0, 0, 1, 1, 2, 2}, 3);
+        CHECK(pp3.ok && pp3.s0 == 2 && pp3.s1 == 4);
+        CHECK(!hy4::pipe_plan3({0, 1, 0, 2}, 3).ok);
+        hy4::BalancedSplit3 bs3_s3 = hy4::balanced_3gpu_pipe_split(
+            dense_b, exp_b, cost, is_dense, nExp,
+            /*free0=*/9.80, /*free1=*/30.10, /*free2=*/30.60, stage_b0,
+            /*cap=*/1.0, /*head_cost0=*/1.0, /*greedy_s0=*/6, /*greedy_s1=*/23, /*greedy_res=*/41LL * 368,
+            /*stream_w=*/1.2, /*head_stream_mul=*/4.5, /*three_stage=*/true, /*stage0_speed=*/1.25);
+        CHECK(bs3_s3.ok);
+        CHECK(bs3_s3.s0 >= 5 && bs3_s3.n0 == 512);
+        CHECK(nL - bs3_s3.s1 <= 19 && bs3_s3.s1 - bs3_s3.s0 <= 19);
     }
     std::puts("hy4_pipe_plan_test: ok");
     return 0;

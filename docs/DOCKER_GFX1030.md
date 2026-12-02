@@ -1,59 +1,42 @@
-# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.1.84.4`)
+# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.1.84.6`)
 
-AMD RDNA2 (`gfx1030`: **Dual Radeon PRO W6800 32 GB × 2 + RX 6950 XT 16 GB** / RX 6800 / 6900 / PRO V620) 및 **AVX2-only 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~100 GiB RAM, THP `[always]`, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 `TP=2 + CPU-lane + 6950 XT Head/MTP` 구성으로 최적화해 실행하는 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
+AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / RX 6800 / 6900 / PRO V620) 및 **AVX2 전용 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~110 GiB RAM, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 최고 성능으로 실행하기 위한 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
 
-> 이번 `v1.1.84.1` 릴리즈는 업스트림 **`v1.1.84`** 기반으로 **Hy4-Flash (`maya-hy4`, `ds4_iq`)** RDNA2 최적화만 집중 적용했으며, GLM-5.3 엔진은 업스트림 `v1.1.84` 상태를 그대로 유지합니다.
-
----
-
-## 1. 이미지 구성 (What Is Inside)
-
-[`docker/Dockerfile.gfx1030`](../docker/Dockerfile.gfx1030)은 AMD TheRock ROCm 7 휠(`rocm[libraries,devel]==7.13.0a20260515`, `gfx103X-all`)을 사용해 Builder 스테이지에서 컴파일하고, Runner(`ubuntu:24.04`) 스테이지에는 런타임 `.so` 및 `rocBLAS` Tensile 테이블(`/opt/rocm/lib`)만 남깁니다.
-
-- **Hy4-Flash 엔진 (`/opt/maya/build-hip/maya-hy4`)**:
-  - `gfx1030` 전용, `-DMAYA_PORTABLE=ON`(Haswell AVX2 호환), `-DMAYA_PREFILL_MMQ=ON`, `-DMAYA_NATIVE_EXPERTS=ON`
-  - **RDNA2 + NVMe + `TP=2 + CPU-lane` 주요 개선 사항**:
-    - **TP=2 CPU-lane 익명 RAM 상주 (`HY4_LANE_RAM=1` + `HY4_TP_LANE=1`)**: `TL[0..tp-1]` 전 멤버가 하나의 `MADV_NOHUGEPAGE` 익명 RAM 버퍼를 공유해 중복 읽기 없이 오프-VRAM 라우티드 Expert를 RAM에 상주
-    - **TP=2 더블-버퍼 비동기 스트리밍 (`HY4_STREAM_PIPE=1`)**: `share == true` 경로까지 확장해 CPU-RAM 복사, H2D DMA, GPU MMQ 연산 3단 파이프라이닝
-    - **RDNA2 `gfx1030` 커널 가속**: `ds4_iq` (`IQ3_XXS` Q4X 포함) 및 `hy4_kernels` (`v_dot2_f32_f16` 32/64-head 프롬프트 어텐션 + `q8o.q == nullptr` 가드, `widen_rows_f16`/`widen_heads_f16`, 병렬 `moe_sort`), `HY4_EXPERT_MMQ`, `HY4_DENSE_MMQ`
-    - **2-GPU 레이어 분할 파이프라이닝 (`HY4_PP=1`, `HY4_PIPE_BALANCE=1`)**: non-P2P 환경에서도 동작하는 더블-버퍼 호스트 스테이징 홉(`pp.host_hop`) 및 균형 레이어 분할 (`hy4_pipe_plan.hpp`)
-    - **Engram NVMe 유지 기본값 (`HY4_EG_RAM=0`, `HY4_EG_POPULATE=0`)**: 63.4 GB FP8 Engram 테이블은 NVMe에 두고 `MADV_RANDOM` 기반 온디맨드 조회, `HY4_LOAD_SEQ=0`으로 NVMe 병렬 로드
-    - **`HY4_PROF=0` / 불리언 플래그 수정**: `HY4_PROF=0` 또는 빈 값이 프로파일러를 켜지 않도록 `env_flag_on` 적용
-- **GLM-5.3 엔진 (`/opt/maya/build-hip/maya`)**: 업스트림 `v1.1.84` 기준 `gfx1030`, `-DMAYA_PORTABLE=ON`
-- **비전 인코더 (`maya-vision`)**: HIP `gfx1030` (`/opt/maya/build-vision/bin/maya-vision`) 및 CPU-only AVX2 (`/opt/maya/build-vision-cpu/bin/maya-vision`)
-- **오프라인 테스트 바이너리 (`/opt/maya/tests/`)**:
-  `hy4_plan_test`, `hy4_engram_ram_test`, `hy4_pipe_plan_test`, `hy4_kernels_test`, `hy4_experts_test`, `glm_model_test`
-- **빌드 타임 자동 검증**:
-  - `CMakeCache.txt` 검증 (`MAYA_PORTABLE=ON`, `GGML_NATIVE=OFF`, `GGML_AVX2=ON`, AVX-512/VNNI/AMX 비활성화)
-  - `objdump -d` 검증: `maya-vision`, `libggml-cpu.a`, `maya_core/engine/kernels/prefill/spec/mmq` 및 `maya-hy4`의 비-CPUID-디스패치 호스트 오브젝트 전체 `zmm == 0`
-  - `clang-offload-bundler` + `llvm-objdump` + `llvm-readobj` 검증: `ds4_iq.cu.o` (`v_dot4_i32_i8 > 0`, `spill_vgpr_count == 0`) 및 `hy4_kernels.cu.o` (`v_dot2_f32_f16 > 0`, `widen_rows_f16`, `widen_heads_f16`, `attn_fdot2_kernel`, `attn_fdot2_64h_kernel`, `spill_vgpr_count == 0`)
-  - `ldd` 검증: 모든 바이너리 `"not found"` 0건 확인
-  - `/opt/maya/build-hip/MAYA-BUILD.json`, `/opt/maya/build-vision/MAYA-BUILD.json` 사전 스탬핑
+- 업스트림 **`v1.1.84`** 기반으로 **Hy4-Flash (`maya-hy4`, `ds4_iq`)** RDNA2·멀티-GPU·메모리 계층 최적화만 집중 적용했으며, **GLM-5.3 엔진(`maya`), `maya.py`, `serve/server.py`는 업스트림 `v1.1.84` 원본 그대로 유지**합니다.
+- 실측 벤치마크 전체 기록(총 34회): [`rdna2_benchmark/README.md`](../rdna2_benchmark/README.md)
 
 ---
 
-## 2. 권장 하드웨어 구성 (`W6800 × 2 + RX 6950 XT + NVMe + 100 GiB RAM`)
+## 1. 핵심 아키텍처 및 `v1.1.84.6` 주요 최적화
 
-**`Hy4-Flash-Maya-L` (`IQ4_XS`)**:
-- 모델 본체 (`-00001-of-00002.gguf`): `89.5 GB`
-- n-gram Engram 테이블 (`-00002-of-00002.gguf`): `63.4 GB` → **NVMe SSD 상주 (`HY4_EG_RAM=0`)**
-- DFly2 드래프터 (`-drafter.dfly2`, `0.9 GB`) + 비전 인코더 (`mmproj`, `0.8 GB`)
-- **권장 배치 (`TP=2 + CPU-lane + 6950 XT Head/MTP`)**:
-  - GPU 1, 2 (W6800 32 GB × 2): Trunk `TP=2` (`--tp 2`)
-  - GPU 0 (RX 6950 XT 16 GB, PCIe Gen3 x4): `--main-gpu 0` (Head + MTP/DFly2 + Vision + KV/Scratch)
-  - Host ~100 GiB RAM: 미적재 오프-VRAM 라우티드 Expert를 `HY4_LANE_RAM=1` 단일 익명 RAM 버퍼에 공유 상주
-  - KV 양자화: `MAYA_HY4_KV=q8` (또는 여유에 따라 `auto`)
+[`docker/Dockerfile.gfx1030`](../docker/Dockerfile.gfx1030)은 AMD TheRock ROCm 7 휠(`rocm[libraries,devel]==7.13.0a20260515`, `gfx103X-all`)로 Builder 스테이지에서 컴파일하고, Runner(`ubuntu:24.04`) 스테이지에는 최소 런타임 `.so` 및 `rocBLAS` Tensile 테이블(`/opt/rocm/lib`)만 포함합니다.
+
+1. **프롬프트 버퍼 서브청킹 다이어트 (`HY4_ATTN_SUB=512`) + MTP `Q4_K` 경량화 (`HY4_MTP_Q4K=1`)**:
+   - MoE 배치 청크(`--chunk 4096`)는 그대로 유지하면서 어텐션·Engram·리드 Dense FP32 작업 버퍼만 `512` 서브청크 단위로 슬라이싱하고, 불필요한 `wcache` 할당을 제거해 **3-GPU 합산 약 7.5~8.0 GB VRAM**을 회수합니다.
+   - MTP 드래프트 블록의 라우티드 전문가와 드래프트 헤드를 `Q4_K`로 양자화(`/data/cache` 영구 캐시)해 `GPU 0`에서 추가로 **약 1.54~1.81 GB VRAM**을 절약하고 드래프트 스텝 지연을 단축합니다.
+   - 절약된 총 **~9.3 GB+ VRAM**이 라우티드 전문가 상주 슬롯으로 전환되어 오프-VRAM 스트리밍 물량이 대폭 감소합니다.
+2. **3-Stage 진정 파이프라인 병렬화 (`HY4_PP=1`, `HY4_PP_3STAGE=1`, `HY4_PIPE_BALANCE=1`)**:
+   - CU 비율을 반영한 `balanced_3gpu_pipe_split`으로 PCIe Gen3 x4 헤드 카드(`GPU 0`, RX 6950 XT 80 CU)에 `512/512` 100% VRAM 상주 레이어를 확대 배치하고, `GPU 0 → GPU 1 → GPU 2` 3개 스테이지 스레드(`Thread A / B / C`)와 4-슬롯 비동기 호스트 준비(`pp.prep_crew`), 비동기 이벤트 핸드오프로 3개 GPU를 동시에 중첩 가동합니다.
+3. **RDNA2 Infinity Cache 상주 슬라이스 융합 MoE MMQ & 네이티브 ISA 가속**:
+   - `gate | up` 병합 MMQ + 레지스터/Infinity Cache 상주 SwiGLU + `down` 슬라이스 융합(`set_moe_mmq`)으로 중간 `sh16` GDDR6 왕복을 제거했습니다.
+   - 어텐션 `v_dot2_f32_f16` 및 `IQ4_XS` 디코드 GEMV에 RDNA2 네이티브 1-사이클 `__builtin_amdgcn_perm`(`v_perm_b32`)과 `PAIR=true`(`RW=2`, 16-lane 서브블록 정렬), 단축 헤드 패킹(`mv_rows`)을 적용했습니다.
+4. **제로카피 하이브리드 디코드(`HY4_FETCH=auto`, `HY4_FETCH_CACHE=0`) + Haswell SMT/2-토큰 AVX2 + 온라인 `HY4_HOT`**:
+   - 추가 호스트 RAM(`0 GB`) 없이 `HY4_PSTREAM` 핀 버퍼를 공유하여 첫 기동 시 `lane` / `gpu` / `mix:K` 중 가장 빠른 모드를 자동 실측·기억합니다.
+   - Haswell 10코어 CPU에서 코어 0을 GPU 제출 스레드 전용으로 비워두고 나머지 코어의 SMT 시블링을 활용(`HY4_CPU_SMT=auto`)하며, 2-토큰 검증 히트 시 `iq4xs_gu_avx2_2`로 가중치 언팩을 절반으로 줄입니다.
+   - Greedy 디코드 시 `2.4 MB` FP32 로짓 D2H 복사를 생략하고 GPU `row_top` 8바이트 결과만 읽으며, `HY4_HOT_ONLINE=64`로 생성 도중에도 핫 전문가를 점진 스왑합니다.
+5. **가용 메모리 기반 부분 Engram RAM 상주 (`HY4_EG_RAM=auto`) & 영구 캐시 (`/data/cache`)**:
+   - `MemAvailable - 14 GiB` 예산 내에서 Engram 테이블 프리픽스와 `token_embd`를 익명 RAM에 적재하고, 모든 보정 결과·MTP `Q4_K` 캐시·`HY4_HOT` 프로필을 `/data/cache`에 영구 보존합니다.
 
 ---
 
-## 3. Docker 이미지 빌드 (Build)
+## 2. Docker 이미지 빌드 (Build)
 
 ```bash
 docker build \
   -f docker/Dockerfile.gfx1030 \
-  --build-arg IMAGE_VERSION=1.1.84.1 \
-  -t kimdictor/project-maya-gfx1030:v1.1.84.1 \
-  -t kimdictor/project-maya-gfx1030:1.1.84.1 \
+  --build-arg IMAGE_VERSION=1.1.84.6 \
+  -t kimdictor/project-maya-gfx1030:v1.1.84.6 \
+  -t kimdictor/project-maya-gfx1030:1.1.84.6 \
   -t kimdictor/project-maya-gfx1030:v1.1.84 \
   -t kimdictor/project-maya-gfx1030:latest \
   .
@@ -61,12 +44,12 @@ docker build \
 
 ---
 
-## 4. Unraid 실행 예시 (`Hy4-Flash-Maya-L`, `TP=2 + CPU-lane + 6950 XT Head/MTP`)
+## 3. Unraid 권장 실행 구성 (`Hy4-Flash-Maya-L`, 3-GPU 80 GB + NVMe + 110 GiB RAM)
 
-아래 명령은 `GPU 0 = RX 6950 XT 16GB`, `GPU 1,2 = W6800 32GB × 2` 환경을 기준으로 합니다 (`--main-gpu 0`, `--tp 2`, `HY4_TP_LANE=1`, `HY4_LANE_RAM=1`, `HY4_EG_RAM=0`).
+`v1.1.84.6`부터 최적 기본값이 엔트리포인트에 모두 내장되어 있으므로, 복잡한 튜닝 환경변수 없이 아래 필수 항목만 지정하는 것이 가장 깔끔하고 빠릅니다.
 
 ```bash
-docker run -d --name maya-hy4-gfx1030 --restart unless-stopped \
+docker run -d --name maya --restart unless-stopped \
   --device=/dev/dri \
   --device=/dev/kfd \
   --group-add video \
@@ -75,62 +58,42 @@ docker run -d --name maya-hy4-gfx1030 --restart unless-stopped \
   --ipc=host \
   --cap-add=IPC_LOCK \
   -p 8080:8080 \
-  -v /mnt/nvme/gguf:/models:ro \
-  -v /mnt/nvme/appdata/maya:/data:rw \
-  -e MAYA_GGUF_DIR=/models/Hy4-Flash-Maya-L \
+  -v /path/to/gguf:/gguf:ro \
+  -v /path/to/appdata/maya:/data:rw \
+  -e TZ="Asia/Seoul" \
+  -e MAYA_GGUF_DIR=/gguf/Hy4-Flash-Maya-L \
   -e MAYA_GPUS=0,1,2 \
-  -e MAYA_CONTEXT=131072 \
-  -e MAYA_HY4_TP=2 \
-  -e MAYA_HY4_MAIN_GPU=0 \
-  -e MAYA_HY4_KV=q8 \
-  -e MAYA_HY4_DRAFTING=auto \
-  kimdictor/project-maya-gfx1030:v1.1.84.1
+  -e MAYA_CONTEXT=196608 \
+  -e MAYA_HY4_DRAFTING=mtp \
+  kimdictor/project-maya-gfx1030:latest
 ```
+
+> **주의 (기존 템플릿 점검 포인트)**:
+> - `MAYA_HY4_TP=2`는 **넣지 마세요** (미설정 시 자동으로 최적 `TP=0` 3-GPU 3-스테이지 파이프라인으로 동작합니다).
+> - `HY4_PROF`는 **넣지 마세요** (디버그 이벤트 동기화로 파이프라인이 비활성화됩니다).
+> - `MAYA_HY4_DRAFTING=mtp`를 지정하면 최초 부팅 시의 2-후보 드래프팅 비교까지 즉시 생략되어 첫 부팅부터 빠르게 기동됩니다 (`auto`로 두어도 첫 1회 측정 후 `/data/cache/hy4-drafting.txt`에 영구 기억됩니다).
 
 ---
 
-## 5. 기본 환경변수 및 토글 (Hy4 Mode 3 / Runtime Env)
+## 4. 주요 환경변수 레퍼런스 (`entrypoint-gfx1030.sh`)
 
-| 환경변수 | 기본값 | 설명 |
-| --- | --- | --- |
-| `HSA_OVERRIDE_GFX_VERSION` | `10.3.0` | RDNA2 `gfx1030` ROCm 호환성 |
-| `HSA_NO_SCRATCH_RECLAIM` | `1` | ROCm 스크래치 재할당 스톨 방지 |
-| `GPU_PINNED_MIN_XFER_SIZE` | `1048576` | HIP pinned DMA 임계값 |
-| `MAYA_UPDATE_CHECK` | `0` | 컨테이너 내 git 자가 업데이트 비활성화 |
-| `HY4_EG_RAM` | `0` | Engram 테이블 NVMe SSD 유지 (`1`=RAM, `2`=mlock) |
-| `HY4_EG_POPULATE` | `0` | 백그라운드 Engram 페이지 선매핑 비활성화 |
-| `HY4_LANE_RAM` | `1` | 오프-VRAM Expert 익명 RAM 공유 상주 (`0`=디스크 mmap) |
-| `HY4_LOAD_SEQ` | `0` | NVMe 병렬 GPU 레이어 로드 (`1`=HDD 순차 로드) |
-| `HY4_STREAM_PIPE` | `1` | CPU→DMA→GPU 더블-버퍼 스트리밍 (`TP=2` 포함) |
-| `HY4_TP_LANE` | (`TP>1` 시 `1`) | `TP>1` 그룹에서 CPU-lane 사용 (`0`으로 비활성화) |
-| `HY4_PROMPT_F16` | `1` | `gfx1030` FP16-output 프롬프트 GEMM (`rocBLAS`) |
-| `HY4_EXPERT_MMQ` | `1` | `ds4_iq` int8 MMQ 전문가 연산 |
-| `HY4_DENSE_MMQ` | `1` | 양자화 dense MMQ 프롬프트 가속 |
-| `HY4_ATTN_FDOT2` | `1` | `v_dot2_f32_f16` 프롬프트 어텐션 |
-| `HY4_ATTN_64H` | `1` | 64-head 단일 블록 `fdot2` 프롬프트 어텐션 |
-| `HY4_HOT` | `1` | 핫 Expert 추적 및 초기 배치 |
-| `HY4_PP` | `1` | 2-GPU 레이어 분할 프롬프트 파이프라인 (호스트 홉 폴백 포함) |
-| `HY4_PIPE_BALANCE` | `1` | 2-GPU 레이어 분할 메모리-계산 균형 플래너 |
-| `MAYA_HY4_TP` | `auto` | Tensor Parallel 멤버 수 (예: `2`) |
-| `MAYA_HY4_MAIN_GPU` | (미설정) | Head/MTP/Vision/Scratch 배치 GPU 인덱스 (예: `0`) |
-| `MAYA_HY4_KV` | `auto` | Latent KV 캐시 형식 (`auto`, `f16`, `q8`) |
-| `MAYA_HY4_DRAFTING` | `auto` | 드래프팅 모드 (`auto`, `on`, `off`, `mtp`, `dfly2`) |
-| `MAYA_HY4_CHUNK` | (미설정) | 프롬프트 청크 크기 오버라이드 |
-| `MAYA_HY4_VISION` | `auto` | `mmproj` 포함 팩 비전 활성 여부 (`auto`, `on`, `off`) |
-| `MAYA_HY4_SLOT_KEEP` / `MAYA_HY4_SLOT_DIR` / `MAYA_HY4_SLOT_MAX_GB` | (미설정) | 대화 슬롯 캐시 유지/경로/용량 설정 |
-| `HY4_PROF` | (해제 / `0`) | `0` 또는 빈 문자열이면 명시적으로 unset 처리 |
-
----
-
-## 6. 오프라인 CI 테스트 실행 방법
-
-```bash
-docker run --rm kimdictor/project-maya-gfx1030:v1.1.84.1 sh -c '
-  set -eu
-  cat /opt/maya/image/version.txt
-  /opt/maya/tests/hy4_plan_test
-  /opt/maya/tests/hy4_engram_ram_test
-  /opt/maya/tests/hy4_pipe_plan_test
-  /opt/maya/tests/hy4_experts_test --cpu-q4x
-'
-```
+| 환경변수 | 기본값 (`v1.1.84.6`) | 설명 |
+| :--- | :---: | :--- |
+| `MAYA_GGUF_DIR` | (필수 또는 `MAYA_CONFIG`) | GGUF 모델 폴더 경로 (자동 인덱싱 후 `/data/pack/<tag>/maya-hy4` 생성) |
+| `MAYA_GPUS` | `0,1` (3-GPU 시 `0,1,2`) | 사용할 GPU 인덱스 목록 |
+| `MAYA_CONTEXT` | `32768` (권장 `196608`) | 최대 컨텍스트 길이 (`Hy4-Flash` 네이티브 최대 `196608`) |
+| `MAYA_HY4_DRAFTING` | `auto` (빠른 부팅 `mtp`) | 드래프팅 모드 (`auto`, `mtp`, `off`, 단일 GPU 시 `dfly2`) |
+| `MAYA_HY4_TP` | `auto` (`0` 선택됨) | 텐서 병렬 수 (PCIe Gen3 3-GPU에서는 미설정/`0` 권장) |
+| `MAYA_HY4_KV` | (미설정 → 엔진 `auto`) | Latent KV 캐시 포맷 (`auto`, `q8`, `f16`) |
+| `MAYA_CACHE_DIR` | `/data/cache` | 보정 결과·MTP `Q4_K` 가중치·`HY4_HOT` 프로필 영구 저장 경로 |
+| `HY4_ATTN_SUB` | `512` | 프롬프트 어텐션·Engram 서브청크 행 수 (VRAM ~7.5 GB 절감, `0`=비활성) |
+| `HY4_MTP_Q4K` | `1` | MTP 드래프트 전문가 및 드래프트 헤드 `Q4_K` 양자화 (`GPU 0` VRAM ~1.6 GB 절감) |
+| `HY4_PP` / `HY4_PP_3STAGE` | `1` / `1` | 3-GPU 3-스테이지 프롬프트 파이프라인 및 비동기 핸드오프 |
+| `HY4_PIPE_BALANCE` | `1` | CU 비율 및 PCIe 대역폭 인지 3-GPU 레이어 균형 분할 |
+| `HY4_FETCH` / `HY4_FETCH_CACHE` | `auto` / `0` | `HY4_PSTREAM` 제로카피 공유 기반 하이브리드 PCIe/CPU 디코드 자동 보정 |
+| `HY4_CPU_SMT` | `auto` | 소수 코어(<=12C) CPU 레인 SMT 시블링 스레드 확장 (`0`=물리 코어만) |
+| `HY4_HOT` / `HY4_HOT_ONLINE` | `1` / `64` | 핫 전문가 VRAM 배치 학습 및 64 유지 토큰 주기 온라인 스왑 (`0`=요청 간만) |
+| `HY4_EG_RAM` / `HY4_EG_POPULATE` | `auto` / `auto` | 가용 RAM 한도 내 Engram 익명 RAM 상주 및 테일 OS 페이지 캐시 예열 |
+| `HY4_PSTREAM` / `HY4_LANE_RAM` | `1` / `1` | 제로카피 핀 익명 RAM 기반 프롬프트 전문가 스트리밍 및 CPU 레인 공유 |
+| `HY4_EXPERT_MMQ` / `HY4_DENSE_MMQ` | `1` / `1` | RDNA2 `dp4a` 슬라이스 융합 MoE MMQ 및 Dense 프롬프트 MMQ |
+| `HY4_ATTN_FDOT2` / `HY4_ATTN_FDOT2_DECODE` / `HY4_ATTN_64H` | `1` / `1` / `1` | RDNA2 `v_dot2_f32_f16` + 네이티브 `v_perm_b32` 어텐션 가속 |

@@ -83,25 +83,43 @@ bool process_mask(cpu_set_t& out) {
 }
 #endif
 // each NUMA node's physical cores (their first logical CPU), only those this process may run on; one node of every
-// core when the host has no NUMA information
+// core when the host has no NUMA information.  HY4_CPU_SMT=1 (or =auto on <= 12-core nodes such as Haswell 10C/20T):
+// appends the SMT sibling threads of worker cores 1..N-1 after the physical cores while keeping core 0's sibling free
+// for the GPU-submitting caller thread, improving DDR4 Memory-Level Parallelism without OS migration jitter.
 std::vector<std::vector<int>> node_cores() {
     std::vector<std::vector<int>> nodes;
 #if defined(__linux__)
+    const char* smt_env = std::getenv("HY4_CPU_SMT");
+    const int smt_mode = (!smt_env || !*smt_env)        ? 0
+                         : (std::strcmp(smt_env, "auto") == 0) ? -1
+                         : (std::atoi(smt_env) != 0)    ? 1
+                                                        : 0;
     cpu_set_t allowed;
     const bool mask = process_mask(allowed);
     auto ok = [&](int c) { return c >= 0 && (!mask || (c < CPU_SETSIZE && CPU_ISSET(c, &allowed))); };
     for (int n = 0; n < 64; ++n) {
         const std::string cl = read_file("/sys/devices/system/node/node" + std::to_string(n) + "/cpulist");
         if (cl.empty()) break;
-        std::vector<int> cores, seen;
+        std::vector<int> cores, smt_sibs, seen;
+        int core0_first = -1;
         for (int c : cpu_list(cl)) {
             if (!ok(c)) continue;
             std::vector<int> sib = cpu_list(
                 read_file("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list"));
             const int first = sib.empty() ? c : sib[0];
-            if (std::find(seen.begin(), seen.end(), first) != seen.end()) continue;
-            seen.push_back(first);
-            cores.push_back(c);
+            if (std::find(seen.begin(), seen.end(), first) == seen.end()) {
+                seen.push_back(first);
+                if (core0_first < 0 && n == 0) core0_first = first;
+                cores.push_back(c);
+            } else if (first != core0_first) {
+                smt_sibs.push_back(c);
+            }
+        }
+        const bool add_smt = (smt_mode == 1) || (smt_mode < 0 && cores.size() <= 12);
+        if (add_smt && !smt_sibs.empty()) {
+            const char* cap_e = std::getenv("HY4_CPU_SMT_MAX");
+            const size_t max_sibs = cap_e && *cap_e ? (size_t) std::max(0, std::atoi(cap_e)) : smt_sibs.size();
+            for (size_t si = 0; si < std::min(max_sibs, smt_sibs.size()); ++si) cores.push_back(smt_sibs[si]);
         }
         if (!cores.empty()) nodes.push_back(cores);
     }

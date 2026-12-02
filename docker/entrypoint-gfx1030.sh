@@ -18,7 +18,7 @@ set -eu
 cd /opt/maya || exit 1
 
 # ------------------------------------------------------------------------------
-# 1. ROCm / HIP runtime & RDNA2 (gfx1030) Hy4-Flash NVMe + TP=2 defaults
+# 1. ROCm / HIP runtime & RDNA2 (gfx1030) Hy4-Flash 3-GPU PP/PSTREAM defaults
 # ------------------------------------------------------------------------------
 export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -32,14 +32,15 @@ export GPU_PINNED_MIN_XFER_SIZE="${GPU_PINNED_MIN_XFER_SIZE:-1048576}"
 # Container hygiene (self-update is a git fast-forward; disabled inside container)
 export MAYA_UPDATE_CHECK="${MAYA_UPDATE_CHECK:-0}"
 
-# Hy4-Flash (maya-hy4) RDNA2 (gfx1030) NVMe + TP=2 / CPU-lane defaults (overridable via -e):
-# - HY4_EG_RAM=0 / HY4_EG_POPULATE=0: keep 63.4 GB FP8 Engram table on NVMe SSD (zero forced RAM bloat)
-# - HY4_LANE_RAM=1: pin remaining off-VRAM routed experts in anonymous MADV_NOHUGEPAGE RAM
-#   (extended in v1.1.84.1 to share one buffer across TP=2 members when HY4_TP_LANE=1)
+# Hy4-Flash (maya-hy4) RDNA2 (gfx1030) 3-GPU PP + Zero-Copy PSTREAM defaults (overridable via -e):
+# - HY4_EG_RAM=auto / HY4_EG_POPULATE=auto: fit as much of the 63.4 GB Engram table + token_embd
+#   into MADV_NOHUGEPAGE RAM as MemAvailable - 14 GiB allows, and warm the tail in OS page cache
+# - HY4_PSTREAM=1 / HY4_LANE_RAM=1: zero-copy shared pinned anonymous RAM buffer for off-VRAM experts
 # - HY4_LOAD_SEQ=0: parallel per-GPU weight load on NVMe (set =1 for HDDs)
-# - HY4_STREAM_PIPE=1: double-buffered streamed experts (extended to TP=2 share=true in v1.1.84.1)
-# - HY4_HOT=1: hot expert tracking / start placement
-# - HY4_PP=1 / HY4_PIPE_BALANCE=1: 2-GPU layer-split prompt pipelining with host-staged hop fallback
+# - HY4_STREAM_PIPE=1: double-buffered streamed experts (including TP=2 share=true when TP > 1)
+# - HY4_EXPERT_MMQ=1 / HY4_DENSE_MMQ=1 / HY4_ATTN_FDOT2=1 / HY4_ATTN_FDOT2_DECODE=1 / HY4_ATTN_64H=1
+# - HY4_HOT=1: hot expert tracking / start placement (persisted under /data/cache)
+# - HY4_PP=1 / HY4_PIPE_BALANCE=1: 2/3-GPU 2-stage prompt pipelining + PCIe-aware 100% GPU0 residency
 export HY4_PROMPT_F16="${HY4_PROMPT_F16:-1}"
 export HY4_EG_RAM="${HY4_EG_RAM:-auto}"
 export HY4_EG_POPULATE="${HY4_EG_POPULATE:-auto}"
@@ -52,8 +53,16 @@ export HY4_DENSE_MMQ="${HY4_DENSE_MMQ:-1}"
 export HY4_ATTN_FDOT2="${HY4_ATTN_FDOT2:-1}"
 export HY4_ATTN_FDOT2_DECODE="${HY4_ATTN_FDOT2_DECODE:-1}"
 export HY4_ATTN_64H="${HY4_ATTN_64H:-1}"
+export HY4_ATTN_SUB="${HY4_ATTN_SUB:-512}"
+export HY4_MTP_Q4K="${HY4_MTP_Q4K:-1}"
+export HY4_FETCH="${HY4_FETCH:-auto}"
+export HY4_FETCH_CACHE="${HY4_FETCH_CACHE:-0}"
+export HY4_CPU_SMT="${HY4_CPU_SMT:-auto}"
 export HY4_HOT="${HY4_HOT:-1}"
+export HY4_HOT_LEARN="${HY4_HOT_LEARN:-1}"
+export HY4_HOT_ONLINE="${HY4_HOT_ONLINE:-64}"
 export HY4_PP="${HY4_PP:-1}"
+export HY4_PP_3STAGE="${HY4_PP_3STAGE:-1}"
 export HY4_PROMPT_PIPE="${HY4_PROMPT_PIPE:-$HY4_PP}"
 export HY4_PIPE_BALANCE="${HY4_PIPE_BALANCE:-1}"
 
@@ -87,6 +96,43 @@ SERVER="/opt/maya/serve/server.py"
 HOST="${MAYA_HOST:-${HOST:-0.0.0.0}}"
 PORT="${MAYA_PORT:-${PORT:-8080}}"
 DATA_DIR="${MAYA_DATA:-/data}"
+CACHE_DIR="${MAYA_CACHE_DIR:-$DATA_DIR/cache}"
+
+# Persist startup calibration & learned HY4_HOT expert placement under /data/cache
+# so container updates (Unraid Force Update) skip ~5-min re-measurements and keep hot expert scores.
+setup_persistent_cache() {
+  _cfg_arg="${1:-}"
+  if [ -d "$DATA_DIR" ] && [ -w "$DATA_DIR" ]; then
+    mkdir -p "$CACHE_DIR" 2>/dev/null || true
+  fi
+  if [ -d "$CACHE_DIR" ] && [ -w "$CACHE_DIR" ]; then
+    export MAYA_GLM_CPU_CAL="${MAYA_GLM_CPU_CAL:-$CACHE_DIR/glm-cpu-cal.txt}"
+    export HY4_Q4X_FILE="${HY4_Q4X_FILE:-$CACHE_DIR/hy4-cpu-lane.txt}"
+    export HY4_ROUTE_FILE="${HY4_ROUTE_FILE:-$CACHE_DIR/hy4-prompt-route.txt}"
+    export HY4_DRAFT_FILE="${HY4_DRAFT_FILE:-$CACHE_DIR/hy4-drafting.txt}"
+    export HY4_FETCH_FILE="${HY4_FETCH_FILE:-$CACHE_DIR/hy4-fetch.txt}"
+    if [ -z "${HY4_HOT_FILE:-}" ] && [ -n "$_cfg_arg" ] && [ -f "$_cfg_arg" ]; then
+      _hot="$("$PYBIN" - "$_cfg_arg" "$CACHE_DIR" <<'PYHOT'
+import json, pathlib, re, sys
+try:
+    cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+args = cfg.get("args") or []
+if "hy4" not in str(cfg.get("exe", "")) and "--pack" not in args:
+    sys.exit(0)
+pack = pathlib.Path(args[args.index("--pack") + 1]) if "--pack" in args[:-1] else None
+name = "" if pack is None else (pack.parent.name if pack.name == "maya-hy4" else pack.name)
+name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "model"
+print(str(pathlib.Path(sys.argv[2]) / f"hy4-expert-hot-{name}.bin"))
+PYHOT
+)"
+      if [ -n "$_hot" ]; then
+        export HY4_HOT_FILE="$_hot"
+      fi
+    fi
+  fi
+}
 
 # Warn if host CPU lacks AVX2 (Haswell Xeon E5-2666 v3 has AVX2; older CPUs do not)
 if [ -r /proc/cpuinfo ] && grep -q '^flags' /proc/cpuinfo && ! grep -m1 '^flags' /proc/cpuinfo | grep -qw avx2; then
@@ -113,17 +159,27 @@ if [ "$#" -gt 0 ]; then
   has_host=0
   has_port=0
   has_config=0
+  mode2_cfg=""
+  prev_is_cfg=0
   for arg in "$@"; do
+    if [ "$prev_is_cfg" -eq 1 ]; then
+      mode2_cfg="$arg"
+      prev_is_cfg=0
+      continue
+    fi
     case "$arg" in
       --engine|--engine=*) has_engine=1 ;;
       --host|--host=*)     has_host=1 ;;
       --port|--port=*)     has_port=1 ;;
-      --config|--config=*) has_config=1 ;;
+      --config)            has_config=1; prev_is_cfg=1 ;;
+      --config=*)          has_config=1; mode2_cfg="${arg#--config=}" ;;
     esac
   done
   if [ "$has_config" -eq 0 ] && [ -n "${MAYA_CONFIG:-}" ]; then
+    mode2_cfg="$MAYA_CONFIG"
     set -- --config "$MAYA_CONFIG" "$@"
   fi
+  setup_persistent_cache "$mode2_cfg"
   if [ "$has_port" -eq 0 ]; then
     set -- --port "$PORT" "$@"
   fi
@@ -450,7 +506,7 @@ if family == "hy4":
     learned_profile = pack_dir / "expert-profile.bin"
     if learned_profile.is_file():
         args += ["--profile", str(learned_profile)]
-    if os.access(pack_dir, os.W_OK):
+    if os.environ.get("HY4_PROFILE_OUT") == "1" and os.access(pack_dir, os.W_OK):
         args += ["--profile-out", str(learned_profile)]
 
     sampling, effort = Q.MODEL_DEFAULTS["hy4"]
@@ -665,8 +721,8 @@ if [ -z "$CFG" ]; then
 [maya-gfx1030] No model config or GGUF source specified.
   Examples:
     - Existing config:       -e MAYA_CONFIG=/data/maya-hy4-flash-maya-l-hip.json
-    - Auto-pack Hy4 GGUF:    -e MAYA_GGUF_DIR=/models/Hy4-Flash-Maya-L -v /mnt/nvme/gguf:/models:ro -v /mnt/nvme/appdata/maya:/data
-    - Auto-pack GLM GGUF:    -e MAYA_GGUF_DIR=/models/Maya-S-v2-IQ2_XXS -v /mnt/diskX/models:/models:ro -v /mnt/user/appdata/maya:/data
+    - Auto-pack Hy4 GGUF:    -e MAYA_GGUF_DIR=/models/Hy4-Flash-Maya-L -v /path/to/gguf:/models:ro -v /path/to/appdata/maya:/data
+    - Auto-pack GLM GGUF:    -e MAYA_GGUF_DIR=/models/Maya-S-v2-IQ2_XXS -v /path/to/models:/models:ro -v /path/to/appdata/maya:/data
     - Direct server:         docker run ... <image> /opt/maya/.venv/bin/python /opt/maya/serve/server.py --engine maya --config /data/cfg.json --host 0.0.0.0 --port 8080
     - Run Hy4 offline tests: docker run ... <image> /opt/maya/tests/hy4_plan_test
 EOF
@@ -689,9 +745,14 @@ if [ -n "$IMG_VER" ]; then
   echo "[maya-gfx1030] Image version: v$IMG_VER"
 fi
 
+setup_persistent_cache "$CFG"
+
 if grep -q 'maya-hy4' "$CFG"; then
   echo "[maya-gfx1030] Starting Project Maya (Hy4-Flash, gfx1030) with config: $CFG"
-  echo "[maya-gfx1030] Hy4 Defaults: HY4_PROMPT_F16=$HY4_PROMPT_F16 HY4_EG_RAM=$HY4_EG_RAM HY4_EG_POPULATE=$HY4_EG_POPULATE HY4_PSTREAM=$HY4_PSTREAM HY4_LANE_RAM=$HY4_LANE_RAM HY4_LOAD_SEQ=$HY4_LOAD_SEQ HY4_STREAM_PIPE=$HY4_STREAM_PIPE HY4_EXPERT_MMQ=$HY4_EXPERT_MMQ HY4_DENSE_MMQ=$HY4_DENSE_MMQ HY4_ATTN_FDOT2=$HY4_ATTN_FDOT2 HY4_ATTN_FDOT2_DECODE=$HY4_ATTN_FDOT2_DECODE HY4_ATTN_64H=$HY4_ATTN_64H HY4_HOT=$HY4_HOT HY4_PP=$HY4_PP HY4_PIPE_BALANCE=$HY4_PIPE_BALANCE HY4_TP_LANE=${HY4_TP_LANE:-auto}"
+  echo "[maya-gfx1030] Hy4 Defaults: HY4_PROMPT_F16=$HY4_PROMPT_F16 HY4_ATTN_SUB=$HY4_ATTN_SUB HY4_MTP_Q4K=$HY4_MTP_Q4K HY4_EG_RAM=$HY4_EG_RAM HY4_EG_POPULATE=$HY4_EG_POPULATE HY4_PSTREAM=$HY4_PSTREAM HY4_LANE_RAM=$HY4_LANE_RAM HY4_FETCH=$HY4_FETCH HY4_CPU_SMT=$HY4_CPU_SMT HY4_LOAD_SEQ=$HY4_LOAD_SEQ HY4_STREAM_PIPE=$HY4_STREAM_PIPE HY4_EXPERT_MMQ=$HY4_EXPERT_MMQ HY4_DENSE_MMQ=$HY4_DENSE_MMQ HY4_ATTN_FDOT2=$HY4_ATTN_FDOT2 HY4_ATTN_FDOT2_DECODE=$HY4_ATTN_FDOT2_DECODE HY4_ATTN_64H=$HY4_ATTN_64H HY4_HOT=$HY4_HOT HY4_HOT_ONLINE=$HY4_HOT_ONLINE HY4_PP=$HY4_PP HY4_PP_3STAGE=$HY4_PP_3STAGE HY4_PIPE_BALANCE=$HY4_PIPE_BALANCE HY4_TP_LANE=${HY4_TP_LANE:-auto}"
+  if [ -n "${HY4_DRAFT_FILE:-}" ] || [ -n "${HY4_HOT_FILE:-}" ]; then
+    echo "[maya-gfx1030] Persistent cache: dir=$CACHE_DIR draft=${HY4_DRAFT_FILE:-default} hot=${HY4_HOT_FILE:-default}"
+  fi
 else
   echo "[maya-gfx1030] Starting Project Maya (GLM-5.3, upstream v1.1.84, gfx1030) with config: $CFG"
 fi

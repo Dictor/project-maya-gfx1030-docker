@@ -1068,8 +1068,13 @@ __global__ void __launch_bounds__(32 * HB) attn_fdot2_kernel(
             for (int i = 0; i < 8; ++i) {
                 const uint32_t va = tile[j][lane + 32 * i];
                 const uint32_t vb = has1 ? tile[j + 1][lane + 32 * i] : 0u;
+#if defined(MAYA_USE_HIP)
+                const uint32_t v0 = __builtin_amdgcn_perm(vb, va, 0x05040100u);
+                const uint32_t v1 = __builtin_amdgcn_perm(vb, va, 0x07060302u);
+#else
                 const uint32_t v0 = __byte_perm(va, vb, 0x5410u);
                 const uint32_t v1 = __byte_perm(va, vb, 0x7632u);
+#endif
                 acc[2 * i] = hy4_fdot2(p01, v0, acc[2 * i]);
                 acc[2 * i + 1] = hy4_fdot2(p01, v1, acc[2 * i + 1]);
             }
@@ -1231,8 +1236,13 @@ __global__ void __launch_bounds__(512, 2) attn_fdot2_64h_kernel(
             for (int i = 0; i < 8; ++i) {
                 const uint32_t va = tile[j][lane + 32 * i];
                 const uint32_t vb = has1 ? tile[j + 1][lane + 32 * i] : 0u;
+#if defined(MAYA_USE_HIP)
+                const uint32_t v0 = __builtin_amdgcn_perm(vb, va, 0x05040100u);
+                const uint32_t v1 = __builtin_amdgcn_perm(vb, va, 0x07060302u);
+#else
                 const uint32_t v0 = __byte_perm(va, vb, 0x5410u);
                 const uint32_t v1 = __byte_perm(va, vb, 0x7632u);
+#endif
 #pragma unroll
                 for (int hh = 0; hh < 4; ++hh) {
                     acc[hh][2 * i] = hy4_fdot2(p01[hh], v0, acc[hh][2 * i]);

@@ -145,6 +145,22 @@ __device__ __forceinline__ int sgn4(uint32_t g, uint32_t b) {
     const uint32_t lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
     return (int) ((g ^ (lo * 255u)) + lo);
 }
+#if defined(MAYA_USE_HIP) && !defined(DS4_IQ_NO_VPERM)
+// Native 1-cycle RDNA v_perm_b32 nibble lookup (bit-exact over all 2^32 inputs; avoids HIP's multi-op __byte_perm emulation
+// and shared-memory table reads by folding kvalues_iq4nl into 4 scalar constant words).
+__device__ __forceinline__ uint32_t tab16_one_hip(uint32_t x, const uint32_t (&t)[4]) {
+    const uint32_t p = x & 0x07070707u;
+    const uint32_t a = __builtin_amdgcn_perm(t[1], t[0], p);
+    const uint32_t b = __builtin_amdgcn_perm(t[3], t[2], p);
+    return __builtin_amdgcn_perm(b, a, ((x >> 1) & 0x04040404u) | 0x03020100u);
+}
+__device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t*) {
+    uint32_t kv[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    return make_int2((int) tab16_one_hip(q4, kv), (int) tab16_one_hip(q4 >> 4, kv));
+}
+#else
 __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vecdotq's get_int_from_table_16
     uint32_t tmp[2];
     const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
@@ -156,6 +172,7 @@ __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vec
     }
     return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420), (int) __byte_perm(tmp[0], tmp[1], 0x7531));
 }
+#endif
 // IQ1_S / IQ1_M: 4 grid values as their int8 codes 8 g +- 1 (g in {-1, 0, 1}): iq1c, iq1_bias (ds4_iq1_codes.hpp)
 // IQ1_M's F16 block scale: the top nibbles of its 4 scale words (s01: words 0, 1; s23: words 2, 3)
 __device__ __forceinline__ float iq1m_d(uint32_t s01, uint32_t s23) {
@@ -2090,9 +2107,14 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
         if (rp) { pdl_launch(gate_up_kernel<T, NE, 4, false, kGuRW, EPI>, g4, kThreads, 0, s, a, ng); return; }
         if (ah) { pdl_launch(gate_up_kernel<T, NE, 1, true, kGuRW, EPI>, grid, kThreads, 0, s, a, ng); return; }
     }
-    // (PAIR: 2 rows a warp, RW 1's bits - a V100, Hy4's experts: IQ2_XXS -12..-20% at 1-4 entries an expert, IQ3_XXS
-    //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
-    if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
+    // (PAIR: 2 rows a warp, RW 1's bits - 16 lanes/row divides 1536-wide Hy4 experts' 48 sub-blocks evenly as 3/lane
+    //  instead of 2 on lanes 0-15 and 1 on lanes 16-31)
+#if defined(MAYA_USE_HIP)
+    constexpr bool kPairType = (T == kIQ2_XXS) || ((T == kIQ3_XXS || T == kIQ4_XS || T == kQ5_K || T == kQ4_K) && NE <= 6);
+#else
+    constexpr bool kPairType = (T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1));
+#endif
+    if constexpr (kPairType && EPI == 0 && kGuRW == 1) {
         if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
             pdl_launch(gate_up_kernel<T, NE, 1, false, 2, EPI, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -2476,6 +2498,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_c <= 2) MR_(2)
             if (max_c <= 3) MR_(3)
             if (max_c <= 4) MR_(4)
+            if (max_c <= 5 && mv56()) MR_(5)
             if (max_c <= 6 && mv56()) MR_(6)
             if (max_c <= 8 && mv8()) MR_(8)
         }
@@ -2484,6 +2507,8 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
     if constexpr (T == kQ8_0)
         if (wide && mv56() && mv8()) {   // (every job's blocks readable in aligned words: mv's check)
             if (max_c <= 1) pdl_launch(mv_kernel<T, 1, true>, grid, kThreads, 0, s, J);
+            else if (max_c <= 2) pdl_launch(mv_kernel<T, 2, true>, grid, kThreads, 0, s, J);
+            else if (max_c <= 3) pdl_launch(mv_kernel<T, 3, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 4) pdl_launch(mv_kernel<T, 4, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 5) pdl_launch(mv_kernel<T, 5, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 6) pdl_launch(mv_kernel<T, 6, true>, grid, kThreads, 0, s, J);
@@ -2492,14 +2517,16 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             return;
         }
     if (max_c <= 1) pdl_launch(mv_kernel<T, 1>, grid, kThreads, 0, s, J);
+    else if (max_c <= 2) pdl_launch(mv_kernel<T, 2>, grid, kThreads, 0, s, J);
+    else if (max_c <= 3) pdl_launch(mv_kernel<T, 3>, grid, kThreads, 0, s, J);
     else if (max_c <= 4) pdl_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, J);
     else if (max_c <= 5 && mv56()) pdl_launch(mv_kernel<T, 5>, grid, kThreads, 0, s, J);
     else if (max_c <= 6 && mv56()) pdl_launch(mv_kernel<T, 6>, grid, kThreads, 0, s, J);
     else if (max_c <= 8 && mv8()) pdl_launch(mv_kernel<T, 8>, grid, kThreads, 0, s, J);
     else pdl_launch(mv_kernel<T, 16>, grid, kThreads, 0, s, J);
 }
-// MAYA_IQ_MV_RW: mv_heads_rows_kernel for short heads (the same bits); unset: on with AMD's gfx1100 and NVIDIA's Volta,
-// where it was measured (3 x RX 7900 XTX: Hy4's k_b / v_b GEMVs a third faster, a window 0.5%; a V100: a window 2%),
+// MAYA_IQ_MV_RW: mv_heads_rows_kernel for short heads (the same bits); unset: on with AMD's gfx1100 / gfx103x and NVIDIA's Volta,
+// where it was measured (3 x RX 7900 XTX / RDNA2 gfx1030: Hy4's k_b / v_b GEMVs pack 4 / 2 short rows per wave32);
 // off with other GPUs; 1 / 0: on / off on any GPU.  set_mv_rows: the tests' override
 std::atomic<int> g_mv_rows{-1};
 bool mv_rows() {
@@ -2517,7 +2544,9 @@ bool mv_rows() {
     if (dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
         cudaDeviceProp p;
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1100", 7) == 0
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                             (std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 ||
+                              std::strncmp(p.gcnArchName, "gfx103", 6) == 0)
                          ? 1
                          : -1;
     }
@@ -2543,6 +2572,8 @@ template <int T, int RW>
 void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s) {
     const dim3 grid((unsigned) ((b.n + kWarps * RW - 1) / (kWarps * RW)), (unsigned) H);
     if (b.ncol <= 1) pdl_launch(mv_heads_rows_kernel<T, 1, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 2) pdl_launch(mv_heads_rows_kernel<T, 2, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 3) pdl_launch(mv_heads_rows_kernel<T, 3, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 4) pdl_launch(mv_heads_rows_kernel<T, 4, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 5, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 6 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 6, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -2568,6 +2599,8 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
     if constexpr (T == kQ8_0)
         if (wide && mv56()) {
             if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 2) pdl_launch(mv_heads_kernel<T, 2, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 3) pdl_launch(mv_heads_kernel<T, 3, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
             else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
             else if (b.ncol <= 5) pdl_launch(mv_heads_kernel<T, 5, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
             else if (b.ncol <= 6) pdl_launch(mv_heads_kernel<T, 6, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -2576,6 +2609,8 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
             return;
         }
     if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 2) pdl_launch(mv_heads_kernel<T, 2>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 3) pdl_launch(mv_heads_kernel<T, 3>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 4) pdl_launch(mv_heads_kernel<T, 4>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_kernel<T, 5>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 6 && mv56()) pdl_launch(mv_heads_kernel<T, 6>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -2720,7 +2755,7 @@ MmqRowsScope::~MmqRowsScope() {
 namespace {
 
 constexpr int kMmqCap = 65536;        // maximum compact rows in one prompt set (4096 x 16 on Hy4)
-constexpr int kMmqBatchRows = 8192;   // cap per-batch scratch rows (~110 MB VRAM on Hy4)
+constexpr int kMmqBatchRows = 4096;   // 4096-row slice (~79 MB working set) stays inside RDNA2's 128 MB Infinity Cache
 bool mmq_on() {
 #if defined(MAYA_DS4_IQ_MMQ)
     if (const char* e = std::getenv("HY4_EXPERT_MMQ")) return std::atoi(e) != 0;
@@ -2968,6 +3003,32 @@ __global__ void mmq_epilogue(const float* __restrict__ g, uint16_t* __restrict__
     h[r * (size_t) ldo + c] = __half_as_ushort(__float2half_rn(v));
 }
 
+// Slice-fused SwiGLU epilogue writing contiguous FP32 rows directly into sc.hf (preserving exact FP16 intermediate
+// rounding to match mmq_epilogue + mmq_half_float bit-for-bit while staying in L3/Infinity Cache).
+__global__ void mmq_epilogue_f32(const float* __restrict__ g, float* __restrict__ hf, int rows, int nff, float limit) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) rows * (size_t) nff) return;
+    const size_t r = i / (size_t) nff, c = i - r * (size_t) nff;
+#ifdef MAYA_LING_SWIGLU
+    const float g0 = g[r * 2 * (size_t) nff + c];
+    const float u0 = g[r * 2 * (size_t) nff + (size_t) nff + c];
+    float v;
+    if (limit > 0.0f) {
+        const float gv = fminf(g0, limit);
+        const float uv = fminf(fmaxf(u0, -limit), limit);
+        v = gv / (1.0f + __expf(-gv)) * uv;
+    } else if (limit < 0.0f) {
+        const float L = -limit;
+        v = fminf(g0 / (1.0f + __expf(-g0)), L) * fminf(fmaxf(u0, -L), L);
+    } else {
+        v = g0 / (1.0f + __expf(-g0)) * u0;
+    }
+#else
+    const float v = swiglu(g[r * 2 * (size_t) nff + c], g[r * 2 * (size_t) nff + (size_t) nff + c], limit);
+#endif
+    hf[i] = __half2float(__float2half_rn(v));
+}
+
 bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
     const int total = mmq_rows;
     if (total <= 0 || total > kMmqCap) return false;
@@ -2988,6 +3049,8 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
     const int min_r = mmq_min_rows(a.tg);
     const size_t bb = (size_t) block_bytes(a.tg);
     const bool multi_ok = (bb > 0 && a.stride % bb == 0 && min_r <= 1);
+    const size_t gu_half_b = (size_t) a.n_ff * row_bytes(a.tg, a.n_embd);
+    const bool gu_contig = (gu_half_b > 0 && a.tr[1] == a.tr[0] + gu_half_b);
     int e0 = 0;
     while (e0 < a.n_exp) {
         int e1 = e0 + 1;
@@ -3028,10 +3091,15 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
             p.expert_bytes = a.stride;
             p.w = (const uint8_t*) a.wbase + a.tr[0] + (size_t) e0 * a.stride;
             p.dst = sc.gu;
-            ctx->run(p, (void*) s);
-            p.w = (const uint8_t*) a.wbase + a.tr[1] + (size_t) e0 * a.stride;
-            p.dst = sc.gu + a.n_ff;
-            ctx->run(p, (void*) s);
+            if (gu_contig) {
+                p.w_rows = 2 * a.n_ff;
+                ctx->run(p, (void*) s);
+            } else {
+                ctx->run(p, (void*) s);
+                p.w = (const uint8_t*) a.wbase + a.tr[1] + (size_t) e0 * a.stride;
+                p.dst = sc.gu + a.n_ff;
+                ctx->run(p, (void*) s);
+            }
         } else {
             for (int e = e0; e < e1; ++e) {
                 const int cnt = hb[e + 1] - hb[e];
@@ -3042,16 +3110,154 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
                 p.expert_bytes = 0;
                 p.w = (const uint8_t*) a.wbase + a.tr[0] + (size_t) e * a.stride;
                 p.dst = sc.gu;
-                ctx->run(p, (void*) s);
-                p.w = (const uint8_t*) a.wbase + a.tr[1] + (size_t) e * a.stride;
-                p.dst = sc.gu + a.n_ff;
-                ctx->run(p, (void*) s);
+                if (gu_contig) {
+                    p.w_rows = 2 * a.n_ff;
+                    ctx->run(p, (void*) s);
+                } else {
+                    p.w_rows = a.n_ff;
+                    ctx->run(p, (void*) s);
+                    p.w = (const uint8_t*) a.wbase + a.tr[1] + (size_t) e * a.stride;
+                    p.dst = sc.gu + a.n_ff;
+                    ctx->run(p, (void*) s);
+                }
             }
         }
         const unsigned epi_blocks = (unsigned) (((size_t) batch_rows * (size_t) a.n_ff + 255) / 256);
         mmq_epilogue<<<epi_blocks, 256, 0, s>>>(sc.gu, a.h + (size_t) r_start * a.ldo, batch_rows, a.n_ff, a.ldo,
                                                  a.limit);
         mmq_check(cudaGetLastError(), "launch");
+        e0 = e1;
+    }
+    mmq_check(cudaEventRecord(sc.ready, s), "scratch completion");
+    sc.recorded = true;
+    return true;
+}
+
+bool mmq_moe_fused(const SetArgs& gu, const SetArgs& dn, cudaStream_t s) {
+    const int total = mmq_rows;
+    if (total <= 0 || total > kMmqCap) return false;
+    if (mmq_rest_rows(gu, gu.tg) != 0 || mmq_rest_rows(dn, dn.td) != 0) return false;
+    int device = 0;
+    cudaStreamCaptureStatus capture;
+    mmq_check(cudaGetDevice(&device), "device query");
+    mmq_check(cudaStreamIsCapturing(s, &capture), "capture query");
+    if (capture != cudaStreamCaptureStatusNone) return false;
+    const int batch_cap = std::min(total, std::max(kMmqBatchRows, gu.max_rows));
+    MmqScratch& sc = mmq_scratch(device, s);
+    if (!sc.ensure(batch_cap, gu.n_exp, gu.n_embd, gu.n_ff)) return false;
+    if (sc.recorded) mmq_check(cudaStreamWaitEvent(s, sc.ready, 0), "scratch wait");
+    const int need_ids = batch_cap + (int) maya::prefill::mmq::IDS_PAD;
+    mmq_iota<<<(need_ids + 255) / 256, 256, 0, s>>>(sc.ids, need_ids);
+    mmq_check(cudaGetLastError(), "launch");
+    auto* ctx = sc.ctx;
+    const int* hb = mmq_host_bounds;
+    const size_t bb_g = (size_t) block_bytes(gu.tg), bb_d = (size_t) block_bytes(dn.td);
+    const bool multi_g = (bb_g > 0 && gu.stride % bb_g == 0 && mmq_min_rows(gu.tg) <= 1);
+    const bool multi_d = (bb_d > 0 && dn.stride % bb_d == 0 && mmq_min_rows(dn.td) <= 1);
+    const size_t gu_half_b = (size_t) gu.n_ff * row_bytes(gu.tg, gu.n_embd);
+    const bool gu_contig = (gu_half_b > 0 && gu.tr[1] == gu.tr[0] + gu_half_b);
+    int e0 = 0;
+    while (e0 < gu.n_exp) {
+        int e1 = e0 + 1;
+        while (e1 < gu.n_exp && hb[e1 + 1] - hb[e0] <= batch_cap) ++e1;
+        const int n_exp_b = e1 - e0;
+        const int batch_rows = hb[e1] - hb[e0];
+        if (batch_rows <= 0) {
+            e0 = e1;
+            continue;
+        }
+        int batch_max_rows = 0;
+        for (int e = e0; e < e1; ++e) batch_max_rows = std::max(batch_max_rows, hb[e + 1] - hb[e]);
+        if (batch_max_rows <= 0) {
+            e0 = e1;
+            continue;
+        }
+        const int r_start = hb[e0] - gu.row0;
+        mmq_shift_bounds<<<(n_exp_b + 256) / 256, 256, 0, s>>>(gu.bounds + e0, sc.b, n_exp_b, hb[e0]);
+        mmq_check(cudaGetLastError(), "launch");
+        maya::prefill::mmq::quantize(gu.xf, gu.idx + r_start, sc.xq, gu.tg, gu.n_embd, gu.ldx, batch_rows, (void*) s);
+        {
+            maya::prefill::mmq::Product p{};
+            p.type = gu.tg;
+            p.w_rows = gu.n_ff;
+            p.w_cols = gu.n_embd;
+            p.xq = sc.xq;
+            p.ids = sc.ids;
+            p.total_rows = batch_rows;
+            p.ld_dst = 2 * gu.n_ff;
+            if (multi_g) {
+                p.n = n_exp_b;
+                p.bounds = sc.b;
+                p.max_rows = gu.tg == kIQ2_S ? std::max(batch_max_rows, 32) : batch_max_rows;
+                p.expert_bytes = gu.stride;
+                p.w = (const uint8_t*) gu.wbase + gu.tr[0] + (size_t) e0 * gu.stride;
+                p.dst = sc.gu;
+                if (gu_contig) {
+                    p.w_rows = 2 * gu.n_ff;
+                    ctx->run(p, (void*) s);
+                } else {
+                    ctx->run(p, (void*) s);
+                    p.w = (const uint8_t*) gu.wbase + gu.tr[1] + (size_t) e0 * gu.stride;
+                    p.dst = sc.gu + gu.n_ff;
+                    ctx->run(p, (void*) s);
+                }
+            } else {
+                for (int e = e0; e < e1; ++e) {
+                    const int cnt = hb[e + 1] - hb[e];
+                    if (cnt <= 0) continue;
+                    p.n = 1;
+                    p.bounds = sc.b + (e - e0);
+                    p.max_rows = gu.tg == kIQ2_S ? std::max(cnt, 32) : cnt;
+                    p.expert_bytes = 0;
+                    p.w = (const uint8_t*) gu.wbase + gu.tr[0] + (size_t) e * gu.stride;
+                    p.dst = sc.gu;
+                    if (gu_contig) {
+                        p.w_rows = 2 * gu.n_ff;
+                        ctx->run(p, (void*) s);
+                    } else {
+                        p.w_rows = gu.n_ff;
+                        ctx->run(p, (void*) s);
+                        p.w = (const uint8_t*) gu.wbase + gu.tr[1] + (size_t) e * gu.stride;
+                        p.dst = sc.gu + gu.n_ff;
+                        ctx->run(p, (void*) s);
+                    }
+                }
+            }
+        }
+        const unsigned epi_blocks = (unsigned) (((size_t) batch_rows * (size_t) gu.n_ff + 255) / 256);
+        mmq_epilogue_f32<<<epi_blocks, 256, 0, s>>>(sc.gu, sc.hf, batch_rows, gu.n_ff, gu.limit);
+        mmq_check(cudaGetLastError(), "launch");
+        maya::prefill::mmq::quantize(sc.hf, nullptr, sc.xq, dn.td, dn.n_ff, dn.n_ff, batch_rows, (void*) s);
+        {
+            maya::prefill::mmq::Product p{};
+            p.type = dn.td;
+            p.w_rows = dn.n_embd;
+            p.w_cols = dn.n_ff;
+            p.xq = sc.xq;
+            p.ids = sc.ids;
+            p.total_rows = batch_rows;
+            p.dst = dn.y + (size_t) r_start * dn.ldo;
+            p.ld_dst = dn.ldo;
+            if (multi_d) {
+                p.n = n_exp_b;
+                p.bounds = sc.b;
+                p.max_rows = dn.td == kIQ2_S ? std::max(batch_max_rows, 32) : batch_max_rows;
+                p.expert_bytes = dn.stride;
+                p.w = (const uint8_t*) dn.wbase + dn.tr[2] + (size_t) e0 * dn.stride;
+                ctx->run(p, (void*) s);
+            } else {
+                for (int e = e0; e < e1; ++e) {
+                    const int cnt = hb[e + 1] - hb[e];
+                    if (cnt <= 0) continue;
+                    p.n = 1;
+                    p.bounds = sc.b + (e - e0);
+                    p.max_rows = dn.td == kIQ2_S ? std::max(cnt, 32) : cnt;
+                    p.expert_bytes = 0;
+                    p.w = (const uint8_t*) dn.wbase + dn.tr[2] + (size_t) e * dn.stride;
+                    ctx->run(p, (void*) s);
+                }
+            }
+        }
         e0 = e1;
     }
     mmq_check(cudaEventRecord(sc.ready, s), "scratch completion");
@@ -3192,8 +3398,24 @@ bool dense_mmq(int type, const uint8_t* w, int n, int k, const float* x, size_t 
     return true;
 }
 
+bool set_moe_mmq(const SetArgs& gu, const SetArgs& dn, cudaStream_t s) {
+    if (!mmq_on() || gu.skip_ge > 0 || dn.skip_ge > 0) return false;
+    static const bool fused_en = !(std::getenv("HY4_EXPERT_MMQ_SLICE") && std::getenv("HY4_EXPERT_MMQ_SLICE")[0] == '0');
+    if (!fused_en) return false;
+    SetArgs gu_chk = gu;
+    uint16_t dummy_h = 0;
+    if (!gu_chk.h) gu_chk.h = &dummy_h;
+    SetArgs dn_chk = dn;
+    if (!dn_chk.xh) dn_chk.xh = &dummy_h;
+    if (!mmq_wanted(gu_chk, true) || !mmq_wanted(dn_chk, false)) return false;
+    return mmq_moe_fused(gu_chk, dn_chk, s);
+}
+
 #elif defined(MAYA_USE_HIP)
 bool dense_mmq(int, const uint8_t*, int, int, const float*, size_t, int, float*, size_t, cudaStream_t) {
+    return false;
+}
+bool set_moe_mmq(const SetArgs&, const SetArgs&, cudaStream_t) {
     return false;
 }
 #endif

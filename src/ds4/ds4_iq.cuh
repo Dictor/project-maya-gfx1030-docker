@@ -136,6 +136,9 @@ private:
 /// Returns false when unsupported, capturing, or scratch allocation fails (caller falls back to FP16 GEMM).
 bool dense_mmq(int type, const uint8_t* w, int n, int k, const float* x, size_t ldx, int rows, float* y, size_t ldy,
                cudaStream_t s);
+/// Slice-fused MoE prompt set (gate|up stacked MMQ -> SwiGLU -> down MMQ in L3/Infinity-Cache-sized row slices),
+/// avoiding full-chunk FP16 intermediate round-trips through global VRAM. Returns false when unsupported.
+bool set_moe_mmq(const SetArgs& gu, const SetArgs& dn, cudaStream_t s);
 #endif
 bool set_gate_up(const SetArgs& a, cudaStream_t s);
 bool set_down(const SetArgs& a, cudaStream_t s);

@@ -596,8 +596,10 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
 std::vector<std::pair<int, double>> row_dist(const float* row, int V, const mm3::sample::Req& r,
                                              const std::vector<int>& hist, int top = -1) {
     if (mm3::sample::penalised(r)) return mm3::sample::dist(row, V, r, hist);
+    if (!(r.temperature > 0.0f) && top >= 0) return {{top, 1.0}};
     int b = top;
     if (b < 0) {
+        if (row == nullptr) return {{0, 1.0}};
         b = 0;
         for (int i = 1; i < V; ++i)
             if (row[i] > row[b]) b = i;
@@ -1356,6 +1358,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
         const bool spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
+        static const bool lh_env = [] {
+            const char* e = std::getenv("HY4_LOGIT_HASH");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool greedy_fast = m.row_top(0) >= 0 && !(r.temperature > 0.0f) && !mm3::sample::penalised(r) && !lh_env;
         const float floor = r.conf >= 0.0f ? r.conf : floor0;
         std::vector<int> drafts;
         Weights wts;   // (plain sampling's rows)
@@ -1399,7 +1406,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             if (k == 0) {
                 extra.seen(0, 0, n_draft);
-                if (!m.forward(&tok, 1, pos, 1, lg.data(), err)) {
+                if (!m.forward(&tok, 1, pos, 1, greedy_fast ? nullptr : lg.data(), err)) {
                     fail = err;
                     break;
                 }
@@ -1408,13 +1415,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                     wts.of(lg.data(), m.vocab(), r.temperature, m.row_top(0));
                     tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
                 } else {
-                    tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+                    tok = mm3::sample::draw(row_dist(greedy_fast ? nullptr : lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
                 }
                 continue;
             }
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lgw.data(), err)) {
+            if (!m.forward(win.data(), k + 1, pos, k + 1, greedy_fast ? nullptr : lgw.data(), err)) {
                 fail = err;
                 break;
             }
@@ -1447,7 +1454,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 state.push_back(x);
             }
             for (int i = 0; i <= k && more && !plain; ++i) {
-                const auto d = row_dist(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r, state, m.row_top(i));
+                const auto d = row_dist(greedy_fast ? nullptr : (lgw.data() + (size_t) i * m.vocab()), m.vocab(), r, state, m.row_top(i));
                 if (i == k) {   // every draft kept: the model's token after them
                     next = mm3::sample::draw(d, rng);
                     break;
@@ -1728,9 +1735,10 @@ bool trial_answer(hy4::Model& m, const std::vector<int>& p, int gen, const Draft
     int n_draft = 0, n_more = 0;
     float floor = 0.0f;
     draft_params(m, a, n_draft, floor, n_more);
+    const bool has_top = m.row_top(0) >= 0;
     auto top_of = [&](const float* row, int r) {
         const int t = m.row_top(r);
-        return t >= 0 ? t : argmax(row, m.vocab());
+        return t >= 0 ? t : (row ? argmax(row, m.vocab()) : 0);
     };
     const double t0 = now();
     int64_t pos = (int64_t) p.size();
@@ -1752,25 +1760,25 @@ bool trial_answer(hy4::Model& m, const std::vector<int>& p, int gen, const Draft
             while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lg.data(), err)) return false;
+            if (!m.forward(win.data(), k + 1, pos, k + 1, has_top ? nullptr : lg.data(), err)) return false;
             pos += 1;
             int i = 0;
             for (; i < k; ++i) {
-                if (top_of(lg.data() + (size_t) i * m.vocab(), i) != drafts[(size_t) i]) break;
+                if (top_of(has_top ? nullptr : (lg.data() + (size_t) i * m.vocab()), i) != drafts[(size_t) i]) break;
                 out.push_back(drafts[(size_t) i]);
                 ++pos;
                 if (drafts[(size_t) i] == m.eos() || (int) out.size() >= gen) break;
             }
             extra.seen(k, i, n_draft);
             if (out.back() == m.eos() || (int) out.size() >= gen) break;
-            tok = top_of(lg.data() + (size_t) i * m.vocab(), i);
+            tok = top_of(has_top ? nullptr : (lg.data() + (size_t) i * m.vocab()), i);
         }
     } else {
         for (int i = 0; i < gen; ++i) {
-            const int next = top_of(lg.data(), 0);
+            const int next = top_of(has_top && i > 0 ? nullptr : lg.data(), 0);
             out.push_back(next);
             if (next == m.eos() || i + 1 >= gen) break;
-            if (!m.forward(&next, 1, pos, 1, lg.data(), err)) return false;
+            if (!m.forward(&next, 1, pos, 1, has_top ? nullptr : lg.data(), err)) return false;
             ++pos;
         }
     }

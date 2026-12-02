@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 #
-# Project Maya - AMD RDNA2 (gfx1030: Dual Radeon PRO W6800 32GB + RX 6950 XT 16GB) Multi-Stage Docker Image
-# Focused on Hy4-Flash (TP=2 + CPU-lane + Head/MTP, NVMe/RAM) on Unraid / Linux x86-64 AVX2-only hosts
-# (e.g. Intel Xeon E5-2666 v3 Haswell, ~100 GiB RAM, THP [always]), while keeping upstream v1.1.84 GLM-5.3 intact.
+# Project Maya - AMD RDNA2 (gfx1030: RX 6950 XT 16GB + Dual Radeon PRO W6800 32GB) Multi-Stage Docker Image
+# Focused on Hy4-Flash (3-GPU TP=0 + HY4_PP + Zero-Copy HY4_PSTREAM + HY4_EG_RAM=auto + AVX2 CPU-lane)
+# on Unraid / Linux x86-64 AVX2-only hosts (e.g. Intel Xeon E5-2666 v3 Haswell, ~110 GiB RAM, NVMe SSD),
+# while keeping upstream v1.1.84 GLM-5.3 intact.
 #
 # Stage 1 (builder): ubuntu:24.04 + AMD TheRock ROCm 7 wheels (.venv) -> compiles:
 #   - build-hip/maya                (GLM-5.3 HIP engine, upstream v1.1.84, gfx1030, MAYA_PORTABLE=ON)
@@ -246,7 +247,14 @@ print(f"Collected stripped ROCm runtime libraries into {dest} ({len(list(dest.gl
 PY
 
 ARG JOBS=""
-COPY . /src
+COPY CMakeLists.txt setup.py VERSION /src/
+COPY cmake /src/cmake
+COPY include /src/include
+COPY src /src/src
+COPY tools /src/tools
+COPY tests /src/tests
+COPY bench /src/bench
+COPY third_party /src/third_party
 WORKDIR /src
 
 # Configure & build Hy4-Flash (maya-hy4) + GLM-5.3 (maya) + Hy4/GLM HIP tests for gfx1030
@@ -660,8 +668,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy Project Maya runtime tree (keep source files needed for MAYA-BUILD.json hash + fixtures)
-COPY --from=builder /src /opt/maya
+# Copy Project Maya runtime tree directly from context (decoupled from builder C++/HIP layer cache)
+COPY . /opt/maya
 RUN rm -rf /opt/maya/.git \
            /opt/maya/tests \
            /opt/maya/bench \
@@ -802,9 +810,17 @@ RUN set -euo pipefail; \
         fi; \
     done; \
     echo "Verified ldd (0 missing libraries) across engine, vision, and test binaries"; \
+    sed -i 's/\r$//' /opt/maya/docker/entrypoint-gfx1030.sh /opt/maya/maya.sh; \
     chmod +x /opt/maya/docker/entrypoint-gfx1030.sh /opt/maya/maya.sh; \
     /opt/maya/.venv/bin/python -c 'import pathlib; b = pathlib.Path("/opt/maya/docker/entrypoint-gfx1030.sh").read_bytes(); assert b"\r" not in b, "CRLF detected in entrypoint-gfx1030.sh"'; \
     sh -n /opt/maya/docker/entrypoint-gfx1030.sh; \
+    mkdir -p /tmp/dry_data/pack/hy4-flash-maya-l-iq4_xs/maya-hy4/tokenizer; \
+    printf 'n_layer 42\n' > /tmp/dry_data/pack/hy4-flash-maya-l-iq4_xs/maya-hy4/hy4.txt; \
+    printf '' > /tmp/dry_data/pack/hy4-flash-maya-l-iq4_xs/maya-hy4/tensors.txt; \
+    printf '{}' > /tmp/dry_data/pack/hy4-flash-maya-l-iq4_xs/maya-hy4/tokenizer/vocab.json; \
+    dry_out="$(MAYA_DATA=/tmp/dry_data MAYA_PACK=/tmp/dry_data/pack/hy4-flash-maya-l-iq4_xs/maya-hy4 MAYA_DRY_RUN=1 /opt/maya/docker/entrypoint-gfx1030.sh)"; \
+    echo "$dry_out" | grep -q 'Persistent cache: dir=/tmp/dry_data/cache draft=/tmp/dry_data/cache/hy4-drafting.txt hot=/tmp/dry_data/cache/hy4-expert-hot-hy4-flash-maya-l-iq4_xs.bin'; \
+    rm -rf /tmp/dry_data; \
     /opt/maya/.venv/bin/python /opt/maya/serve/server.py --help >/dev/null; \
     /opt/maya/.venv/bin/python /opt/maya/tools/iq_pack.py --help >/dev/null; \
     /opt/maya/.venv/bin/python /opt/maya/tools/hy4/pack_gguf.py --help >/dev/null; \
@@ -817,7 +833,7 @@ RUN set -euo pipefail; \
 
 ARG IMAGE_VERSION=""
 LABEL org.opencontainers.image.title="Project Maya (AMD RDNA2 gfx1030)" \
-      org.opencontainers.image.description="Project Maya v1.1.84.1 for AMD RDNA2 gfx1030 (Hy4-Flash TP=2/CPU-lane optimized, Haswell AVX2 portable)" \
+      org.opencontainers.image.description="Project Maya for AMD RDNA2 gfx1030 (Hy4-Flash 3-GPU PP/PSTREAM & Haswell AVX2 optimized)" \
       org.opencontainers.image.version="${IMAGE_VERSION}"
 
 WORKDIR /opt/maya

@@ -27,6 +27,30 @@ inline PipePlan pipe_plan(const std::vector<int>& layer_gpu, int n_gpu) {
     return p;
 }
 
+/// 3-GPU prompt pipeline stage plan: true when n_gpu == 3 and layers partition contiguously into
+/// GPU 0 [0, s0), GPU 1 [s0, s1), GPU 2 [s1, nL).
+struct PipePlan3 {
+    bool ok = false;
+    int s0 = 0;   // first layer index on GPU 1
+    int s1 = 0;   // first layer index on GPU 2
+};
+inline PipePlan3 pipe_plan3(const std::vector<int>& layer_gpu, int n_gpu) {
+    PipePlan3 p;
+    if (n_gpu != 3 || layer_gpu.size() < 3 || layer_gpu[0] != 0) return p;
+    int s0 = 0;
+    while (s0 < (int) layer_gpu.size() && layer_gpu[(size_t) s0] == 0) ++s0;
+    if (s0 <= 0 || s0 >= (int) layer_gpu.size() || layer_gpu[(size_t) s0] != 1) return p;
+    int s1 = s0;
+    while (s1 < (int) layer_gpu.size() && layer_gpu[(size_t) s1] == 1) ++s1;
+    if (s1 <= s0 || s1 >= (int) layer_gpu.size() || layer_gpu[(size_t) s1] != 2) return p;
+    for (size_t il = (size_t) s1; il < layer_gpu.size(); ++il)
+        if (layer_gpu[il] != 2) return p;
+    p.ok = true;
+    p.s0 = s0;
+    p.s1 = s1;
+    return p;
+}
+
 struct PipeChunk {
     int off = 0;
     int len = 0;
@@ -149,11 +173,13 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
                                                int n_expert, double free0, double free1, double free2,
                                                double stage_bytes0, double cap, double head_cost0,
                                                int greedy_s0, int greedy_s1, int64_t greedy_res,
-                                               double stream_w = 1.2, double head_stream_mul = 1.0) {
+                                               double stream_w = 1.2, double head_stream_mul = 1.0,
+                                               bool three_stage = false, double stage0_speed = 1.0) {
     BalancedSplit3 best;
     const int nL = (int) dense_b.size();
     if (nL < 3 || n_expert <= 0 || greedy_s0 <= 0 || greedy_s1 <= greedy_s0 || greedy_s1 >= nL) return best;
     const int max_n = std::min(n_expert, (int) std::floor(std::max(0.0, std::min(1.0, cap)) * n_expert));
+    const double s0_div = std::max(0.25, stage0_speed);
     auto fit_side = [&](int a, int b, double fb, int& out_n, int64_t& out_res, int& out_moe) -> bool {
         double dsum = 0.0, esum = 0.0;
         int n_moe = 0;
@@ -193,16 +219,17 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
         out_res = (int64_t) n_moe * max_n;
         return true;
     };
-    auto span_cost = [&](int a, int b, double hc, int n_res, double smul) {
-        double c = hc;
+    auto span_cost = [&](int a, int b, double hc, int n_res, double smul, double comp_div = 1.0) {
+        double comp = hc;
         const double sf = (stream_w > 0.0 && n_expert > 0)
                               ? (stream_w * smul * ((double) std::max(0, n_expert - n_res) / (double) n_expert))
                               : 0.0;
+        double strm = 0.0;
         for (int i = a; i < b; ++i) {
-            c += cost[(size_t) i];
-            if (!is_dense[(size_t) i]) c += sf;
+            comp += cost[(size_t) i];
+            if (!is_dense[(size_t) i]) strm += sf;
         }
-        return c;
+        return comp / std::max(0.25, comp_div) + strm;
     };
     int total_moe = 0;
     for (int i = 0; i < nL; ++i)
@@ -210,15 +237,26 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
     const double greedy_n = total_moe > 0 ? (double) greedy_res / (double) total_moe : 0.0;
     const int def_gn = (int) std::floor(greedy_n);
     const int min_side_n = greedy_n > 0.0 ? (int) std::floor(0.85 * greedy_n) : 0;
-    const double greedy_stage0 = span_cost(0, greedy_s0, head_cost0, def_gn, head_stream_mul) +
-                                 span_cost(greedy_s0, greedy_s1, 0.0, def_gn, 1.0);
-    const double greedy_stage1 = span_cost(greedy_s1, nL, 0.0, def_gn, 1.0);
-    // Include 15% of the faster stage's cost so two candidates with equal bottleneck stage prefer eliminating
-    // slow-PCIe head GPU0 streaming (100% VRAM residency on GPU0) rather(than) tying on max(c0, c1) alone.
-    auto pipe_obj = [](double c0, double c1) {
-        return std::max(c0, c1) + 0.15 * std::min(c0, c1);
+    auto eval_obj = [&](double g0_c, double g1_c, double g2_c, int m0_cur, int n0_cur) {
+        if (three_stage) {
+            const double mx = std::max(g0_c, std::max(g1_c, g2_c));
+            // Slow-PCIe head GPU0 (head_stream_mul > 1.5): partial layers force x4 PStream + P2P hx contention & decode syncs.
+            const double x4_pen = (head_stream_mul > 1.5 && n0_cur < max_n && m0_cur > 0)
+                                      ? (double) m0_cur * ((double) (max_n - n0_cur) / (double) std::max(1, n_expert)) *
+                                            head_stream_mul
+                                      : 0.0;
+            return mx + 0.12 * (g0_c + g1_c + g2_c) + x4_pen;
+        }
+        const double st0 = g0_c + g1_c;
+        return std::max(st0, g2_c) + 0.15 * std::min(st0, g2_c);
     };
-    double best_obj = pipe_obj(greedy_stage0, greedy_stage1);
+    int gm0 = 0;
+    for (int i = 0; i < greedy_s0; ++i)
+        if (!is_dense[(size_t) i]) ++gm0;
+    const double g0_div = three_stage ? s0_div : 1.0;
+    double best_obj = eval_obj(span_cost(0, greedy_s0, head_cost0, def_gn, head_stream_mul, g0_div),
+                               span_cost(greedy_s0, greedy_s1, 0.0, def_gn, 1.0),
+                               span_cost(greedy_s1, nL, 0.0, def_gn, 1.0), gm0, def_gn);
     int64_t best_res = greedy_res;
     const int64_t min_res_part = (int64_t) std::floor(0.98 * (double) greedy_res);
     // When slow-PCIe head GPU0 (head_stream_mul > 1.5) achieves 100% VRAM residency (full0=1, zero x4 streaming),
@@ -240,10 +278,9 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
                 if (greedy_n > 0.0 && ((m1 > 0 && n1 < min_side_n) || (m2 > 0 && n2 < min_side_n))) continue;
                 const int64_t tot_res = r0 + r1 + r2;
                 if (tot_res < min_res) continue;
-                const double c0 = span_cost(0, s0, head_cost0, n0, head_stream_mul) +
-                                  span_cost(s0, s1, 0.0, n1, 1.0);
-                const double c1 = span_cost(s1, nL, 0.0, n2, 1.0);
-                const double obj = pipe_obj(c0, c1);
+                const double obj = eval_obj(span_cost(0, s0, head_cost0, n0, head_stream_mul, g0_div),
+                                            span_cost(s0, s1, 0.0, n1, 1.0),
+                                            span_cost(s1, nL, 0.0, n2, 1.0), m0, n0);
                 if (obj < best_obj - 1e-6 || (std::fabs(obj - best_obj) <= 1e-6 && tot_res > best_res)) {
                     best.ok = true;
                     best.s0 = s0;
@@ -256,6 +293,7 @@ inline BalancedSplit3 balanced_3gpu_pipe_split(const std::vector<double>& dense_
                 }
             }
         }
+        if (full0 == 1 && best.ok && head_stream_mul > 1.5) break;
     }
     return best;
 }

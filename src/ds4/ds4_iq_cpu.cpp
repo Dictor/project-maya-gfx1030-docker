@@ -1322,6 +1322,80 @@ IQ_AVX2 void iq4xs_gu_avx2_1(const uint8_t* gate, const uint8_t* up, size_t rb, 
     }
 }
 
+IQ_AVX2 void iq4xs_gu_avx2_2(const uint8_t* gate, const uint8_t* up, size_t rb, int nb, const block_q8_K* y0,
+                             const block_q8_K* y1, float* go0, float* go1, float* uo0, float* uo1, int r0, int r1) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
+    const __m256i k0f = _mm256_set1_epi8(0x0F), sh4 = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    const uint8_t* bg = gate + (size_t) r0 * rb;
+    const uint8_t* bu = up + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq4_xs);
+    __m256 accg0 = _mm256_setzero_ps(), accg1 = _mm256_setzero_ps();
+    __m256 accu0 = _mm256_setzero_ps(), accu1 = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, bg += BB, bu += BB) {
+        if (b + 2 < nbt) {
+            _mm_prefetch((const char*) (bg + 2 * BB), _MM_HINT_T0);
+            _mm_prefetch((const char*) (bu + 2 * BB), _MM_HINT_T0);
+        }
+        const __m256i scg = iq4xs_scales_vec(bg);
+        const __m256i scu = iq4xs_scales_vec(bu);
+        __m256i sg0 = _mm256_setzero_si256(), sg1 = _mm256_setzero_si256();
+        __m256i su0 = _mm256_setzero_si256(), su1 = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i qa0 = _mm256_loadu_si256((const __m256i*) (y0[i].qs + 64 * p));
+            const __m256i qa1 = _mm256_loadu_si256((const __m256i*) (y0[i].qs + 64 * p + 32));
+            const __m256i qb0 = _mm256_loadu_si256((const __m256i*) (y1[i].qs + 64 * p));
+            const __m256i qb1 = _mm256_loadu_si256((const __m256i*) (y1[i].qs + 64 * p + 32));
+            const __m256i id0 = _mm256_set1_epi32(2 * p), id1 = _mm256_set1_epi32(2 * p + 1);
+            {
+                const __m256i xg = _mm256_loadu_si256((const __m256i*) (bg + 8 + 32 * p));
+                const __m256i xg0 = _mm256_permute4x64_epi64(xg, 0x44), xg1 = _mm256_permute4x64_epi64(xg, 0xEE);
+                const __m256i vg0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xg0, sh4), k0f));
+                const __m256i vg1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xg1, sh4), k0f));
+                const __m256i av0 = _mm256_abs_epi8(vg0), av1 = _mm256_abs_epi8(vg1);
+                const __m256i sw0 = _mm256_permutevar8x32_epi32(scg, id0), sw1 = _mm256_permutevar8x32_epi32(scg, id1);
+                sg0 = _mm256_add_epi32(sg0, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(av0, _mm256_sign_epi8(qa0, vg0)), sw0),
+                                                             _mm256_madd_epi16(_mm256_maddubs_epi16(av1, _mm256_sign_epi8(qa1, vg1)), sw1)));
+                sg1 = _mm256_add_epi32(sg1, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(av0, _mm256_sign_epi8(qb0, vg0)), sw0),
+                                                             _mm256_madd_epi16(_mm256_maddubs_epi16(av1, _mm256_sign_epi8(qb1, vg1)), sw1)));
+            }
+            {
+                const __m256i xu = _mm256_loadu_si256((const __m256i*) (bu + 8 + 32 * p));
+                const __m256i xu0 = _mm256_permute4x64_epi64(xu, 0x44), xu1 = _mm256_permute4x64_epi64(xu, 0xEE);
+                const __m256i vu0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xu0, sh4), k0f));
+                const __m256i vu1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srlv_epi32(xu1, sh4), k0f));
+                const __m256i av0 = _mm256_abs_epi8(vu0), av1 = _mm256_abs_epi8(vu1);
+                const __m256i sw0 = _mm256_permutevar8x32_epi32(scu, id0), sw1 = _mm256_permutevar8x32_epi32(scu, id1);
+                su0 = _mm256_add_epi32(su0, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(av0, _mm256_sign_epi8(qa0, vu0)), sw0),
+                                                             _mm256_madd_epi16(_mm256_maddubs_epi16(av1, _mm256_sign_epi8(qa1, vu1)), sw1)));
+                su1 = _mm256_add_epi32(su1, _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(av0, _mm256_sign_epi8(qb0, vu0)), sw0),
+                                                             _mm256_madd_epi16(_mm256_maddubs_epi16(av1, _mm256_sign_epi8(qb1, vu1)), sw1)));
+            }
+        }
+        const float dy0 = y0[i].d, dy1 = y1[i].d;
+        const float dxg = h2f((uint16_t) (bg[0] | (bg[1] << 8)));
+        const float dxu = h2f((uint16_t) (bu[0] | (bu[1] << 8)));
+        accg0 = _mm256_fmadd_ps(_mm256_set1_ps(dxg * dy0), _mm256_cvtepi32_ps(sg0), accg0);
+        accg1 = _mm256_fmadd_ps(_mm256_set1_ps(dxg * dy1), _mm256_cvtepi32_ps(sg1), accg1);
+        accu0 = _mm256_fmadd_ps(_mm256_set1_ps(dxu * dy0), _mm256_cvtepi32_ps(su0), accu0);
+        accu1 = _mm256_fmadd_ps(_mm256_set1_ps(dxu * dy1), _mm256_cvtepi32_ps(su1), accu1);
+        if (++i == nb) {
+            go0[r] = hsum_ggml(accg0);
+            go1[r] = hsum_ggml(accg1);
+            uo0[r] = hsum_ggml(accu0);
+            uo1[r] = hsum_ggml(accu1);
+            accg0 = _mm256_setzero_ps();
+            accg1 = _mm256_setzero_ps();
+            accu0 = _mm256_setzero_ps();
+            accu1 = _mm256_setzero_ps();
+            i = 0;
+            ++r;
+        }
+    }
+}
+
 void iq4xs_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 4) {
@@ -2122,6 +2196,9 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 #if defined(IQ_X86)
         if (f.tg == GGML_TYPE_IQ4_XS && g_iq4v == 4 && nt == 1) {
             iq4xs_gu_avx2_1(gate, up, f.gu_row, f.n_embd / QK_K, (const block_q8_K*) act[0], go[0], uo[0], r0, r1);
+        } else if (f.tg == GGML_TYPE_IQ4_XS && g_iq4v == 4 && nt == 2 && g_iq4v_multi) {
+            iq4xs_gu_avx2_2(gate, up, f.gu_row, f.n_embd / QK_K, (const block_q8_K*) act[0], (const block_q8_K*) act[1],
+                            go[0], go[1], uo[0], uo[1], r0, r1);
         } else
 #endif
         {

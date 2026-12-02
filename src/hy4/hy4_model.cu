@@ -275,7 +275,24 @@ void bf16_to_q4_k(const uint16_t* src, size_t rows, int k, uint8_t* dst, size_t 
 bool mtp_q4k_on() {
     static const bool on = [] {
         const char* e = std::getenv("HY4_MTP_Q4K");
-        return e && std::atoi(e) != 0;
+        if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+        return true;   // default on HIP: halves MTP expert bandwidth and reclaims ~1.8 GB VRAM on head GPU
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+bool wcache_wanted() {
+    static const bool on = [] {
+        const char* e = std::getenv("HY4_WCACHE");
+        if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_IQ_MMQ)
+        const char* dm = std::getenv("HY4_DENSE_MMQ");
+        if (!dm || !*dm || std::atoi(dm) != 0) return false;   // dense MMQ multiplies Q8_0/Q6_K directly without F16 wcache
+#endif
+        return true;
     }();
     return on;
 }
@@ -709,11 +726,11 @@ struct Model::Impl {
         std::vector<CpuEntry> lane_entries;
         int route_side = -1;           // (a prompt chunk's layer timed for the route's rates: 0 lane, 1 stream; route_add)
         double route_amount = 0;       // (... its lane entries / its streamed MB)
-        int eg_slot = 0;               // (HY4_PP: the Engram set engram() reads - 1: pp.eg2's, an odd chunk's)
-        Stats st;                      // (stage 1's counts, into the engine's at the forward's end)
-    } sh[2];
+        int eg_slot = 0;               // (HY4_PP: the Engram set engram() reads - 0..3 via eg_buf_of)
+        Stats st;                      // (stage 1/2's counts, into the engine's at the forward's end)
+    } sh[3];
     StageHost& shost() { return sh[t_pp_stage]; }
-    Stats& sst() { return t_pp_stage ? sh[1].st : st; }   // (HY4_PP: the counts the calling thread adds to)
+    Stats& sst() { return t_pp_stage ? sh[t_pp_stage].st : st; }   // (HY4_PP: the counts the calling thread adds to)
     const double ev_poll_s = (double) lane_waits().ev_poll_us * 1e-6;   // (0: asleep on the event at once)
     // (HY4_PP: a pipelined forward in flight - both stages' threads call into the CPU lane: pp_lane_mu serialises
     //  lane->parallel_for and cpu_experts, which upstream otherwise calls from the one engine thread)
@@ -747,6 +764,8 @@ struct Model::Impl {
         bool want = false;             // (on, but held off for the GPU fetch's trial: Model::load's lane turn has it)
         bool rec = false;              // (this forward is a token window: its rows' routes go to pend)
         int max_swaps = 1 << 30;
+        int online_tokens = 0;         // (HY4_HOT_ONLINE=N: mid-answer rebalance every N kept tokens; 0 = between requests only)
+        int online_swaps = 16;         // (HY4_HOT_ONLINE_SWAPS: cap per online tick to keep step pause < 2 ms)
         double horizon = 1024.0, margin = 2.0, ratio = 1.25;
         std::string file;
         std::vector<float> score;      // [n_layer][n_expert]
@@ -788,7 +807,8 @@ struct Model::Impl {
         if (r < 0 || r >= tops_n || h_top == nullptr) return -1;
         float best = 0.0f;
         int bi = -1;
-        for (int p = 0; p <= tp; ++p) {
+        const int n_parts = head_tp ? (tp + 1) : 1;
+        for (int p = 0; p < n_parts; ++p) {
             const float* q = h_top + ((size_t) p * W + (size_t) r) * 2;
             int id;
             std::memcpy(&id, q, 4);
@@ -1344,7 +1364,7 @@ struct Model::Impl {
     }
 
     // ------------------------------------------------------------ loading
-    const Tensor* need(const std::string& n, std::string& err) {
+    const Tensor* need(const std::string& n, std::string& err) const {
         const Tensor* t = pk.get(n);
         if (!t) err = "the pack has no " + n;
         return t;
@@ -2021,28 +2041,31 @@ struct Model::Impl {
     // sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again
     // (a V100, a 16K prompt in sub-chunks of 1024: 0.9 s of f16_rows).  HY4_WCACHE=0: decoded a GEMM at a time
     static constexpr size_t kWCache = 80u << 20;   // (values)
-    bool wc_on = false;
-    size_t wc_used = 0;
-    std::vector<std::pair<const uint8_t*, size_t>> wc_map;   // (a matrix's bytes -> its F16 rows' offset)
-    void wc_reset(bool on) {
-        static const bool off = std::getenv("HY4_WCACHE") && std::getenv("HY4_WCACHE")[0] == '0';
-        wc_on = on && !off;
-        wc_used = 0;
-        wc_map.clear();
+    struct WcState {
+        bool on = false;
+        size_t used = 0;
+        std::vector<std::pair<const uint8_t*, size_t>> map;
+    } wc_st[4];
+    void wc_reset(bool on, int slot = -1) {
+        WcState& ws = wc_st[slot >= 0 ? slot : t_pp_stage];
+        ws.on = on && wcache_wanted();
+        ws.used = 0;
+        ws.map.clear();
     }
     // matrix w (rows of k values, n of them) as F16 rows in the cache - decoded at its first use while the cache is on;
     // nullptr: off, or no room (the caller decodes it as before)
     const uint16_t* wc_get(Gpu& gp, int type, const uint8_t* w, size_t ld, int k, int n) {
-        if (!wc_on || gp.wcache == nullptr) return nullptr;
-        for (const auto& [p, off] : wc_map)
+        WcState& ws = wc_st[&gp == &hm ? 3 : t_pp_stage];
+        if (!ws.on || gp.wcache == nullptr) return nullptr;
+        for (const auto& [p, off] : ws.map)
             if (p == w) return gp.wcache + off;
         const size_t need = (size_t) k * n;
-        if (wc_used + need > kWCache) return nullptr;
+        if (ws.used + need > kWCache) return nullptr;
         (void) ld;
-        if (!iq::f16_rows(type, w, k, n, gp.wcache + wc_used, k, gp.s)) return nullptr;
-        wc_map.push_back({w, wc_used});
-        wc_used += (need + 127) / 128 * 128;
-        return gp.wcache + wc_map.back().second;
+        if (!iq::f16_rows(type, w, k, n, gp.wcache + ws.used, k, gp.s)) return nullptr;
+        ws.map.push_back({w, ws.used});
+        ws.used += (need + 127) / 128 * 128;
+        return gp.wcache + ws.map.back().second;
     }
     // (H, ff: the most heads and the widest dense / shared FFN a layer gives the GPU - a tensor-parallel member's share)
     size_t scratch_floats(size_t& f16, size_t& ints, size_t H = 64, size_t ff = 0) const {
@@ -2061,7 +2084,7 @@ struct Model::Impl {
         f += W * E / 32;                                                                        // (the side stream's)
         const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
         f16 = std::max(A * qk, T * std::max({E, lat, ffe})) + kBand + 16 * T * ffe + (lat16_on ? T * lat : 0) +
-              (A < T ? kWCache : 0);
+              (A < T && wcache_wanted() ? kWCache : 0);
         ints = T * 16 + 3 * T + A * maxk + A + 2 * 16 * T + 1024 + 4 * 16 * W + W * qk / 4 + 2 * W * lat / 4 +
                16 * W * ffe / 4 + A * egc / 4 + W * E / 4;
         return f;
@@ -2075,35 +2098,84 @@ struct Model::Impl {
     }
 
     int main_gi = 0;
-    // The drafts' copy of the output head in Q4_K (ggml's own rounding, the BF16 rows a thread a share): a quarter of the
-    // BF16 head's bytes for the drafts' top token - the drafts are checked by the model's own head, so only how often
-    // they hold depends on it (HY4_DRAFT_HEAD=q8: Q8_0, half the bytes)
+    std::string cache_dir_path() const {
+        if (const char* cd = std::getenv("MAYA_CACHE_DIR"))
+            if (*cd) return cd;
+        if (const char* df = std::getenv("HY4_DRAFT_FILE")) {
+            std::string s(df);
+            const size_t sl = s.find_last_of("/\\");
+            if (sl != std::string::npos) return s.substr(0, sl);
+        }
+        return std::string();
+    }
+    // The drafts' copy of the output head in Q4_K (ggml's own rounding, from BF16 / Q8_0 / Q6_K / F16 / F32 rows):
+    // halves Q8_0 head read bytes on every MTP draft step while the trunk verifies against the full output head.
+    // (HY4_DRAFT_HEAD=q8 or =off keeps the model's own output head)
+    bool draft_head_q4k_wanted() const {
+        const char* dh = std::getenv("HY4_DRAFT_HEAD");
+        if (dh && (std::string(dh) == "q8" || std::string(dh) == "off" || std::string(dh) == "0")) return false;
+        std::string e2;
+        const Tensor* t = need("output.weight", e2);
+        if (!t) return false;
+        const int st = type_id(t->type);
+        if (st == iq::kQ4_K || !tok_type_ok(st) || g.n_embd % 256 != 0) return false;
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return st == kBF16 || (dh && std::string(dh) == "q4_k");
+#endif
+    }
     bool draft_head_q4k(Gpu& hg, std::string& err) {
         VPart vpart(kVDrafter);
         const Tensor* t = need("output.weight", err);
         if (!t) return false;
+        const int st = type_id(t->type);
+        if (!tok_type_ok(st)) {
+            err = "the drafts' head: output.weight type " + t->type + " not supported for Q4_K rounding";
+            return false;
+        }
         const int k = g.n_embd;
-        const size_t rows = (size_t) t->n(1), rb = iq::row_bytes(iq::kQ4_K, k);
-        if (k % 256 || rb == 0) {
+        const size_t rows = (size_t) t->n(1), rb = iq::row_bytes(iq::kQ4_K, k), srb = row_bytes(st, k);
+        if (k % 256 || rb == 0 || srb == 0) {
             err = "the drafts' head: rows of " + std::to_string(k) + " are not whole Q4_K blocks";
             return false;
         }
         std::vector<uint8_t> q(rows * rb);
-        const uint16_t* src = (const uint16_t*) pk.data(*t);
-        const int nt = (int) std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
-        std::vector<std::thread> th;
-        for (int w = 0; w < nt; ++w)
-            th.emplace_back([&, w] {
-                std::vector<float> x((size_t) k);
-                for (size_t r = (size_t) w; r < rows; r += (size_t) nt) {
-                    for (int i = 0; i < k; ++i) {
-                        const uint32_t b = (uint32_t) src[r * (size_t) k + (size_t) i] << 16;
-                        std::memcpy(&x[(size_t) i], &b, 4);
+        bool loaded_cache = false;
+        const std::string cdir = cache_dir_path();
+        std::string cfile;
+        if (!cdir.empty() && !(std::getenv("HY4_MTP_Q4K_CACHE") && std::getenv("HY4_MTP_Q4K_CACHE")[0] == '0')) {
+            char tag[160];
+            std::snprintf(tag, sizeof tag, "/hy4-draft-head-q4k-%d-%zu-%d-%llu.bin", st, rows, k,
+                          (unsigned long long) t->bytes);
+            cfile = cdir + tag;
+            std::ifstream in(cfile, std::ios::binary);
+            if (in && in.read((char*) q.data(), (std::streamsize) q.size())) loaded_cache = true;
+        }
+        if (!loaded_cache) {
+            const uint8_t* src = pk.data(*t);
+            const int nt = (int) std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> th;
+            for (int w = 0; w < nt; ++w)
+                th.emplace_back([&, w] {
+                    std::vector<float> x((size_t) k);
+                    for (size_t r = (size_t) w; r < rows; r += (size_t) nt) {
+                        tok_row(st, src + r * srb, k, x.data());
+                        quantize_row_q4_K_ref(x.data(), q.data() + r * rb, k);
                     }
-                    quantize_row_q4_K_ref(x.data(), q.data() + r * rb, k);
+                });
+            for (auto& x : th) x.join();
+            if (!cfile.empty()) {
+                const std::string tmp = cfile + ".tmp";
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (ofs && ofs.write((const char*) q.data(), (std::streamsize) q.size())) {
+                    ofs.close();
+                    (void) std::rename(tmp.c_str(), cfile.c_str());
+                } else {
+                    (void) std::remove(tmp.c_str());
                 }
-            });
-        for (auto& x : th) x.join();
+            }
+        }
         uint8_t* d = nullptr;
         if (!hg.alloc(d, q.size(), err)) return false;
         CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
@@ -2192,7 +2264,30 @@ struct Model::Impl {
     bool mtp_room = false;
     bool mtp_counted() const { return mtp_room && g.n_mtp > 0; }
     double mtp_plan_bytes() const {
-        return mtp_counted() ? (double) layer_bytes(g.n_layer) * 0.56 + mtp_rows_bytes(Tc, g.n_embd) : 0;
+        if (!mtp_counted()) return 0;
+        double base = (double) layer_bytes(g.n_layer) * 0.56;
+        if (mtp_q4k_on() && g.n_lat % 256 == 0 && g.n_ff_exp % 256 == 0) {
+            const std::string p = "blk." + std::to_string(g.n_layer) + ".";
+            std::string e2;
+            const Tensor *tg = need(p + "ffn_gate_exps.weight", e2), *td = need(p + "ffn_down_exps.weight", e2);
+            if (tg && td && type_id(tg->type) == kBF16 && type_id(td->type) == kBF16) {
+                auto al = [](size_t b) { return (b + 255) / 256 * 256; };
+                const size_t gb = iq::row_bytes(iq::kQ4_K, g.n_lat) * (size_t) g.n_ff_exp;
+                const size_t db = iq::row_bytes(iq::kQ4_K, g.n_ff_exp) * (size_t) g.n_lat;
+                const double q4_exp = (double) g.n_expert * (double) al(2 * al(gb) + db);
+                const double bf16_exp = (double) g.n_expert * 3.0 * (double) g.n_lat * (double) g.n_ff_exp * 2.0;
+                const double non_exp = std::max(0.0, (double) layer_bytes(g.n_layer) - bf16_exp);
+                base = non_exp * 0.56 + q4_exp;
+            }
+        }
+        double dhead = 0.0;
+        if (draft_head_q4k_wanted()) {
+            std::string e2;
+            const Tensor* to = need("output.weight", e2);
+            if (to && type_id(to->type) != kBF16)
+                dhead = (double) to->n(1) * (double) iq::row_bytes(iq::kQ4_K, g.n_embd);
+        }
+        return base + dhead + mtp_rows_bytes(Tc, g.n_embd);
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
@@ -2870,9 +2965,21 @@ struct Model::Impl {
                 const double stage_b0 = (cap < 1.0 || greedy_res < (int64_t) (g.n_layer - g.n_dense_lead) * g.n_expert)
                                             ? eb_max * stage_slots()
                                             : 0.0;
+                const char* pp_env = std::getenv("HY4_PP");
+                if (!pp_env || !*pp_env) pp_env = std::getenv("HY4_PROMPT_PIPE");
+                const char* p3_env = std::getenv("HY4_PP_3STAGE");
+                const bool want_3s = (pp_env && *pp_env && std::atoi(pp_env) != 0) &&
+                                     !(p3_env && *p3_env && std::atoi(p3_env) == 0) && !o.dfly2;
+                int cu0 = 0, cu1 = 0;
+                cudaDeviceGetAttribute(&cu0, cudaDevAttrMultiProcessorCount, devs[0]);
+                cudaDeviceGetAttribute(&cu1, cudaDevAttrMultiProcessorCount, devs[1]);
+                double s0_spd = (cu0 > 0 && cu1 > 0) ? std::max(0.8, std::min(1.5, (double) cu0 / (double) cu1)) : 1.0;
+                if (const char* sp_e = std::getenv("HY4_PIPE_S0_SPEED")) {
+                    if (*sp_e) s0_spd = std::max(0.5, std::min(2.0, std::atof(sp_e)));
+                }
                 const BalancedSplit3 bs3 = balanced_3gpu_pipe_split(
                     db, eb, lc, is_d, g.n_expert, free_b[0], free_b[1], free_b[2], stage_b0, cap, 1.0, s0_g, s1_g,
-                    greedy_res, stream_w, head_mul);
+                    greedy_res, stream_w, head_mul, want_3s, s0_spd);
                 if (bs3.ok) {
                     for (int il = 0; il < g.n_layer; ++il) {
                         const int gi = il < bs3.s0 ? 0 : il < bs3.s1 ? 1 : 2;
@@ -3896,20 +4003,69 @@ struct Model::Impl {
             // Read gate, up, and down tensors sequentially by role (vs interleaving 3 distant offsets per expert)
             // so disk reads stay linear across each tensor.
             const size_t sgb = round ? (size_t) lat * ff * 2 : gb, sdb = round ? (size_t) ff * lat * 2 : db;
-            std::vector<uint8_t> host(l.blob * 64);
-            for (int s0 = 0; s0 < l.n_res; s0 += 64) {   // (slot s0 + i holds expert res[s0 + i])
+            bool mtp_cached = false;
+            std::string mtp_cfile;
+            if (q4 && l.mtp && l.n_res == g.n_expert && !cache_dir_path().empty() &&
+                !(std::getenv("HY4_MTP_Q4K_CACHE") && std::getenv("HY4_MTP_Q4K_CACHE")[0] == '0')) {
+                char tag[180];
+                std::snprintf(tag, sizeof tag, "/hy4-mtp-q4k-%d-%d-%d-%llu.bin", g.n_expert, lat, ff,
+                              (unsigned long long) (tg->bytes + tu->bytes + td->bytes));
+                mtp_cfile = cache_dir_path() + tag;
+                std::ifstream in(mtp_cfile, std::ios::binary);
+                if (in) {
+                    in.seekg(0, std::ios::end);
+                    const auto sz = in.tellg();
+                    if (sz == (std::streamoff) (l.blob * (size_t) l.n_res)) {
+                        in.seekg(0, std::ios::beg);
+                        std::vector<uint8_t> chunk(l.blob * 64);
+                        mtp_cached = true;
+                        for (int s0 = 0; s0 < l.n_res; s0 += 64) {
+                            const size_t nb = l.blob * (size_t) std::min(64, l.n_res - s0);
+                            if (!in.read((char*) chunk.data(), (std::streamsize) nb)) {
+                                mtp_cached = false;
+                                break;
+                            }
+                            CK(cudaMemcpy(l.experts + (size_t) s0 * l.blob, chunk.data(), nb, cudaMemcpyHostToDevice));
+                        }
+                    }
+                }
+            }
+            std::ofstream mtp_out_f;
+            std::string mtp_tmp;
+            if (!mtp_cached && !mtp_cfile.empty()) {
+                mtp_tmp = mtp_cfile + ".tmp";
+                mtp_out_f.open(mtp_tmp, std::ios::binary | std::ios::trunc);
+            }
+            std::vector<uint8_t> host(mtp_cached ? 0 : l.blob * 64);
+            for (int s0 = 0; !mtp_cached && s0 < l.n_res; s0 += 64) {   // (slot s0 + i holds expert res[s0 + i])
                 const int ne = std::min(64, l.n_res - s0);
                 if (q4) {
-                    const int nt = (int) std::max(1u, std::min(64u, std::thread::hardware_concurrency()));
-                    for (int i = 0; i < ne; ++i)
-                        bf16_to_q4_k((const uint16_t*) (sg + (size_t) res[(size_t) (s0 + i)] * sgb), (size_t) ff, lat,
-                                     host.data() + (size_t) i * l.blob + l.tr[0], gb / (size_t) ff, nt);
-                    for (int i = 0; i < ne; ++i)
-                        bf16_to_q4_k((const uint16_t*) (su + (size_t) res[(size_t) (s0 + i)] * sgb), (size_t) ff, lat,
-                                     host.data() + (size_t) i * l.blob + l.tr[1], gb / (size_t) ff, nt);
-                    for (int i = 0; i < ne; ++i)
-                        bf16_to_q4_k((const uint16_t*) (sd + (size_t) res[(size_t) (s0 + i)] * sdb), (size_t) lat, ff,
-                                     host.data() + (size_t) i * l.blob + l.tr[2], db / (size_t) lat, nt);
+                    const int nt = (int) std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+                    auto q4_role = [&](const uint8_t* sbase, size_t sstride, int rows_r, int cols_r, size_t off_r,
+                                       size_t rb_r) {
+                        const size_t tot = (size_t) ne * (size_t) rows_r;
+                        std::vector<std::thread> th;
+                        for (int w = 0; w < nt; ++w)
+                            th.emplace_back([&, w] {
+                                std::vector<float> x((size_t) cols_r);
+                                for (size_t idx = (size_t) w; idx < tot; idx += (size_t) nt) {
+                                    const size_t ei = idx / (size_t) rows_r, ri = idx % (size_t) rows_r;
+                                    const uint16_t* sp = (const uint16_t*) (sbase + (size_t) res[(size_t) (s0 + (int) ei)] * sstride) +
+                                                         ri * (size_t) cols_r;
+                                    for (int c = 0; c < cols_r; ++c) {
+                                        const uint32_t u = (uint32_t) sp[c] << 16;
+                                        std::memcpy(&x[(size_t) c], &u, 4);
+                                    }
+                                    quantize_row_q4_K_ref(x.data(), host.data() + ei * l.blob + off_r + ri * rb_r, cols_r);
+                                }
+                            });
+                        for (auto& t : th) t.join();
+                    };
+                    q4_role(sg, sgb, ff, lat, l.tr[0], gb / (size_t) ff);
+                    q4_role(su, sgb, ff, lat, l.tr[1], gb / (size_t) ff);
+                    q4_role(sd, sdb, lat, ff, l.tr[2], db / (size_t) lat);
+                    if (mtp_out_f.is_open())
+                        mtp_out_f.write((const char*) host.data(), (std::streamsize) (l.blob * (size_t) ne));
                 } else if (round) {
                     for (int i = 0; i < ne; ++i)
                         bf16_to_q8_0((const uint16_t*) (sg + (size_t) res[(size_t) (s0 + i)] * sgb), (size_t) ff, lat,
@@ -3933,6 +4089,12 @@ struct Model::Impl {
                 }
                 CK(cudaMemcpy(l.experts + (size_t) s0 * l.blob, host.data(), l.blob * (size_t) ne,
                               cudaMemcpyHostToDevice));
+            }
+            if (mtp_out_f.is_open()) {
+                const bool ok_w = (bool) mtp_out_f;
+                mtp_out_f.close();
+                if (ok_w && !mtp_cfile.empty()) (void) std::rename(mtp_tmp.c_str(), mtp_cfile.c_str());
+                else if (!mtp_tmp.empty()) (void) std::remove(mtp_tmp.c_str());
             }
         }
         return caches(l, gp, err);
@@ -4176,7 +4338,7 @@ struct Model::Impl {
                (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
                take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
                take(gp.xh16, std::max(A * qk, T * std::max({E, lat, ffe}))) && take(gp.wband, kBand) &&
-               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, kWCache)) &&
+               take(gp.sh16, 16 * T * ffe) && (A >= T || !wcache_wanted() || take(gp.wcache, kWCache)) &&
                take(gp.sy, 16 * T * lat) && take(gp.cpo, T * lat) && take(gp.bounds, 1025) && take(gp.stok, 16 * T) &&
                take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
                take(gp.dmask, (size_t) kSub * dense_max) &&
@@ -4781,14 +4943,18 @@ struct Model::Impl {
             !f32(hg, "output_hc_base.weight", hh_base, err, g.hc) || !f32(hg, "output_hc_scale.weight", hh_scale, err, 1) ||
             !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err) || !hg.alloc(hring, (size_t) ring * g.n_embd, err))
             return false;
+        if (!h_top && !std::getenv("HY4_ROW_TOP_HOST")) {
+            CK(cudaSetDevice(hg.dev));
+            CK(cudaHostAlloc(&h_top, sizeof(float) * 2 * W * (size_t) (tp + 1), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(h_top, 0, sizeof(float) * 2 * W * (size_t) (tp + 1));
+        }
         if (o.mtp && g.n_mtp > 0) {   // (after the head: its BF16 rounding is the MTP block's alone)
             VPart vpart(kVDrafter);
             const double tm = now_s();
             M.il = g.n_layer;
             M.gpu = head_gpu;
             bool ok = load_layer(M, err);
-            const char* dh = std::getenv("HY4_DRAFT_HEAD");
-            if (ok && out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
+            if (ok && draft_head_q4k_wanted()) {
                 ok = draft_head_q4k(hg, err);
             } else if (ok && out.type == kBF16) {
                 t_round_bf16 = true;
@@ -4844,8 +5010,8 @@ struct Model::Impl {
             err = "output.weight: a type maya-hy4 does not read";
             return false;
         }
-        // host staging
-        CK(cudaMallocHost(&h_x, sizeof(float) * Tc * g.hc * g.n_embd));
+        // host staging (at least 4 slots of Tc*E so 3-stage HY4_PP can prep chunk k+1 while k, k-1, k-2 are active)
+        CK(cudaMallocHost(&h_x, sizeof(float) * Tc * std::max(4, g.hc) * g.n_embd));
         CK(cudaMallocHost(&h_eg, (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
                                      std::max(1, pk.eg.head_dim)));
         CK(cudaMallocHost(&h_valid, sizeof(float) * Tc));
@@ -4945,8 +5111,9 @@ struct Model::Impl {
             }
             // (the placer's lists of each layer's CPU-lane experts taken here, as loaded: HY4_HOT's swaps do not wait
             //  for it - they would move with its timing, and the answers with them)
-            if (lane && !o.trial && !fetch_setup(err)) return false;
+            // Initialize HY4_PSTREAM first so fetch_setup can share its pinned off-VRAM expert pages zero-copy.
             if (lane && !o.trial && !ps_init(err)) return false;
+            if (lane && !o.trial && !fetch_setup(err)) return false;
             lane_ram_loaded = ps.on || (fx.layers > 0 && fx.lane_store);
             lane_ram_writable = false;
             if (ps.on) {
@@ -7131,8 +7298,8 @@ struct Model::Impl {
     bool ps_init(std::string& err) {
         char buf[340];
         if (!ps_want) return true;
-        if (!lane || tp > 1 || G.empty() || fx.want != 0) {
-            info.push_back("INFO HY4_PSTREAM: off (requires layer split / 1-GPU with CPU lane and no GPU fetch)");
+        if (!lane || tp > 1 || G.empty()) {
+            info.push_back("INFO HY4_PSTREAM: off (requires layer split / 1-GPU with CPU lane)");
             return true;
         }
         if (const char* m = std::getenv("HY4_PSTREAM_MIN_T")) ps.min_T = std::max(64, std::atoi(m));
@@ -7220,7 +7387,8 @@ struct Model::Impl {
                     (void) cudaSetDevice(G[0].dev);
                     for (size_t i; (i = next.fetch_add(1)) < ls.size();) {
                         if (!ok.load(std::memory_order_relaxed)) break;
-                        if (cudaHostRegister(ls[i]->ps_mem, ls[i]->ps_bytes, cudaHostRegisterPortable) != cudaSuccess)
+                        if (cudaHostRegister(ls[i]->ps_mem, ls[i]->ps_bytes,
+                                             cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess)
                             ok.store(false);
                     }
                 });
@@ -7354,68 +7522,84 @@ struct Model::Impl {
                 }
             }
         }
-        // the copies in RAM, a layer at a time while the RAM holds them
+        // Zero-copy share HY4_PSTREAM's already-pinned off-VRAM buffers (0 GB extra RAM, 0 s copy/pin) when available
+        // in staging/hybrid modes (mix:K, or gpu with HY4_FETCH_CACHE=0).
+        const bool share_ps = ps.on && (fx.want == 3 || fx.mode == 2 || !fx.cache);
+        if (share_ps) fx.cache = false;
         const double tot = (double) ram_total(), head = std::max(4.0 * 1073741824.0, 0.1 * tot);
         double budget = (double) ram_available() - head;
         if (const char* gb = std::getenv("HY4_FETCH_GB")) budget = std::min(budget, std::atof(gb) * 1e9);
-        fx.lane_store = lane->nodes() == 1 && num("HY4_FETCH_LANE_FILE", 0.0) == 0.0;
+        fx.lane_store = !share_ps && lane->nodes() == 1 && num("HY4_FETCH_LANE_FILE", 0.0) == 0.0;
         bool pin_failed = false;
         int n_copied = 0;
         for (Layer* lp : ls) {
             Layer& l = *lp;
-            const size_t bytes = (size_t) g.n_expert * l.blob;
-            if ((double) bytes > budget || pin_failed) break;
-            uint8_t* mem = (uint8_t*) ram_alloc(bytes);
-            if (mem == nullptr) break;
-            const double tf = now_s();
-            const CpuExperts& cx = l.cex;
-            lane->parallel_for(g.n_expert * 3, [&](int it) {
-                const int e = it / 3, r = it % 3;
-                uint8_t* d = mem + (size_t) e * l.blob + l.tr[r];
-                if (r == 0) std::memcpy(d, cx.G((size_t) e), cx.g_stride);
-                else if (r == 1) std::memcpy(d, cx.U((size_t) e), cx.g_stride);
-                else std::memcpy(d, cx.D((size_t) e), cx.d_stride);
-            });
-            fx.fill_s += now_s() - tf;
-            const double tq = now_s();
-            const bool pinned =
-                cudaHostRegister(mem, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
-            if (!pinned) {
-                (void) cudaGetLastError();
-                pin_failed = true;
-            }
-            fx.pin_s += now_s() - tq;
-            if (!pinned && !fx.lane_store) {
-                ram_free(mem, bytes);
-                break;
-            }
-            fx.mem.push_back(mem);
-            fx.bytes.push_back(bytes);
-            fx.pinned.push_back(pinned ? 1 : 0);
-            fx.gb += (double) bytes / 1e9;
-            budget -= (double) bytes;
-            ++n_copied;
-            l.fx_mem = mem;
-            if (fx.lane_store) {   // (the same bytes: the lane's answers unchanged)
-                l.fx_file[0] = l.cex.gate;
-                l.fx_file[1] = l.cex.up;
-                l.fx_file[2] = l.cex.down;
-                l.fx_step0 = l.cex.step;
-                l.cex.gate = mem + l.tr[0];
-                l.cex.up = mem + l.tr[1];
-                l.cex.down = mem + l.tr[2];
-                l.cex.step = l.blob;
-            }
-            if (!pinned) continue;
             Gpu& gp = G[(size_t) l.gpu];
             CK(cudaSetDevice(gp.dev));
-            void* dp = nullptr;   // (WDDM: the device may address it elsewhere)
-            if (cudaHostGetDevicePointer(&dp, mem, 0) != cudaSuccess || dp == nullptr) {
-                (void) cudaGetLastError();
-                continue;
+            std::vector<unsigned long long> hp((size_t) g.n_expert, 0ull);
+            if (share_ps && l.ps_mem != nullptr && l.ps_m > 0) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, l.ps_mem, 0) != cudaSuccess || dp == nullptr) {
+                    (void) cudaGetLastError();
+                    pin_failed = true;
+                    continue;
+                }
+                for (int e = 0; e < g.n_expert; ++e) {
+                    const int q = (size_t) e < l.ps_of.size() ? l.ps_of[(size_t) e] : -1;
+                    if (q >= 0) hp[(size_t) e] = (unsigned long long) ((uint8_t*) dp + (size_t) q * l.blob);
+                }
+            } else {
+                const size_t bytes = (size_t) g.n_expert * l.blob;
+                if ((double) bytes > budget || pin_failed) break;
+                uint8_t* mem = (uint8_t*) ram_alloc(bytes);
+                if (mem == nullptr) break;
+                const double tf = now_s();
+                const CpuExperts& cx = l.cex;
+                lane->parallel_for(g.n_expert * 3, [&](int it) {
+                    const int e = it / 3, r = it % 3;
+                    uint8_t* d = mem + (size_t) e * l.blob + l.tr[r];
+                    if (r == 0) std::memcpy(d, cx.G((size_t) e), cx.g_stride);
+                    else if (r == 1) std::memcpy(d, cx.U((size_t) e), cx.g_stride);
+                    else std::memcpy(d, cx.D((size_t) e), cx.d_stride);
+                });
+                fx.fill_s += now_s() - tf;
+                const double tq = now_s();
+                const bool pinned =
+                    cudaHostRegister(mem, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
+                if (!pinned) {
+                    (void) cudaGetLastError();
+                    pin_failed = true;
+                }
+                fx.pin_s += now_s() - tq;
+                if (!pinned && !fx.lane_store) {
+                    ram_free(mem, bytes);
+                    break;
+                }
+                fx.mem.push_back(mem);
+                fx.bytes.push_back(bytes);
+                fx.pinned.push_back(pinned ? 1 : 0);
+                fx.gb += (double) bytes / 1e9;
+                budget -= (double) bytes;
+                ++n_copied;
+                l.fx_mem = mem;
+                if (fx.lane_store) {   // (the same bytes: the lane's answers unchanged)
+                    l.fx_file[0] = l.cex.gate;
+                    l.fx_file[1] = l.cex.up;
+                    l.fx_file[2] = l.cex.down;
+                    l.fx_step0 = l.cex.step;
+                    l.cex.gate = mem + l.tr[0];
+                    l.cex.up = mem + l.tr[1];
+                    l.cex.down = mem + l.tr[2];
+                    l.cex.step = l.blob;
+                }
+                if (!pinned) continue;
+                void* dp = nullptr;   // (WDDM: the device may address it elsewhere)
+                if (cudaHostGetDevicePointer(&dp, mem, 0) != cudaSuccess || dp == nullptr) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                for (int e = 0; e < g.n_expert; ++e) hp[(size_t) e] = (unsigned long long) ((uint8_t*) dp + (size_t) e * l.blob);
             }
-            std::vector<unsigned long long> hp((size_t) g.n_expert);
-            for (int e = 0; e < g.n_expert; ++e) hp[(size_t) e] = (unsigned long long) ((uint8_t*) dp + (size_t) e * l.blob);
             if (!gp.alloc(l.fx_hptr, (size_t) g.n_expert, err) || !gp.alloc(l.fx_owner, (size_t) std::max(1, l.n_res), err) ||
                 !gp.alloc(l.fx_score, (size_t) g.n_expert, err))
                 return false;
@@ -7474,20 +7658,29 @@ struct Model::Impl {
         }
         if (!h_who) CK(cudaMallocHost(&h_who, sizeof(int) * W * 16));
         if (!fetch_rate(*ls.front(), fx.gbs, err)) return false;
+        if (fx.want == 2) fx.mode = 1;
+        if (fx.want == 3) fx.mode = 2;
         if (hot.on && fetch_pending()) {   // (auto's trial: its CPU lane turn timed with HY4_HOT, as the lane runs)
             hot.want = true;
             hot.on = false;
-        } else if (hot.on) {
+        } else if (hot.on && fx.cache) {
             hot.on = false;
             info.push_back("INFO HY4_HOT: off with the GPU fetch (the fetch's own cache follows the routing)");
         }
-        if (fx.want == 2) fx.mode = 1;
-        if (fx.want == 3) fx.mode = 2;
-        std::snprintf(buf, sizeof buf, "INFO GPU fetch: %d of %zu CPU-lane layers' experts copied into RAM (%.1f GB, %.1f s; "
-                      "pinned in %.1f s%s), the GPU copies them at %.1f GB/s; %s%s", fx.layers, ls.size(), fx.gb,
-                      fx.fill_s, fx.pin_s, fx.lane_store ? "; the CPU lane reads them there" : "", fx.gbs,
-                      fx.want == 1 && !fx.memo ? "measured at the first token steps" : fetch_name(fx.mode),
-                      fx.mode == 2 ? (" " + std::to_string(fx.k)).c_str() : "");
+        if (share_ps) {
+            std::snprintf(buf, sizeof buf,
+                          "INFO GPU fetch: %d of %zu CPU-lane layers sharing HY4_PSTREAM's %.1f GB pinned RAM (0.0 GB extra RAM), "
+                          "the GPU copies them at %.1f GB/s; %s%s",
+                          fx.layers, ls.size(), ps.gb, fx.gbs,
+                          fx.want == 1 && !fx.memo ? "measured at the first token steps" : fetch_name(fx.mode),
+                          fx.mode == 2 ? (" " + std::to_string(fx.k)).c_str() : "");
+        } else {
+            std::snprintf(buf, sizeof buf, "INFO GPU fetch: %d of %zu CPU-lane layers' experts copied into RAM (%.1f GB, %.1f s; "
+                          "pinned in %.1f s%s), the GPU copies them at %.1f GB/s; %s%s", fx.layers, ls.size(), fx.gb,
+                          fx.fill_s, fx.pin_s, fx.lane_store ? "; the CPU lane reads them there" : "", fx.gbs,
+                          fx.want == 1 && !fx.memo ? "measured at the first token steps" : fetch_name(fx.mode),
+                          fx.mode == 2 ? (" " + std::to_string(fx.k)).c_str() : "");
+        }
         info.push_back(buf);
         (void) n_copied;
         return true;
@@ -7507,9 +7700,21 @@ struct Model::Impl {
     bool fetch_rate(Layer& l, double& gbs, std::string& err) {
         Gpu& gp = G[(size_t) l.gpu];
         CK(cudaSetDevice(gp.dev));
-        const int n = std::min(16, gp.fxs.n_stage);
-        std::vector<unsigned long long> src((size_t) n), dst((size_t) n);
-        CK(cudaMemcpy(src.data(), l.fx_hptr, sizeof(unsigned long long) * n, cudaMemcpyDeviceToHost));
+        std::vector<unsigned long long> all((size_t) g.n_expert, 0ull), src, dst;
+        CK(cudaMemcpy(all.data(), l.fx_hptr, sizeof(unsigned long long) * g.n_expert, cudaMemcpyDeviceToHost));
+        const int cap_n = std::min(16, gp.fxs.n_stage);
+        for (unsigned long long p : all) {
+            if (p != 0ull) {
+                src.push_back(p);
+                if ((int) src.size() >= cap_n) break;
+            }
+        }
+        const int n = (int) src.size();
+        if (n <= 0) {
+            gbs = gp.h2d_gbs;
+            return true;
+        }
+        dst.resize((size_t) n);
         for (int i = 0; i < n; ++i) dst[(size_t) i] = (unsigned long long) (gp.stage + (size_t) i * l.blob);
         const unsigned nf = (unsigned) n;
         CK(cudaMemcpy(gp.fxs.src, src.data(), sizeof(unsigned long long) * n, cudaMemcpyHostToDevice));
@@ -7595,6 +7800,7 @@ struct Model::Impl {
     }
     // the slots as loaded (after a trial of gpu): the experts that moved copied back from RAM
     bool fetch_restore(std::string& err) {
+        if (!fx.cache) return true;
         for (Layer& l : L) {
             if (!l.fx_on) continue;
             Gpu& gp = G[(size_t) l.gpu];
@@ -7729,6 +7935,10 @@ struct Model::Impl {
         }
         const char* learn = std::getenv("HY4_HOT_LEARN");
         hot.learn = !o.trial && !hot.file.empty() && (!hot.loaded || (learn && std::atoi(learn) != 0));
+        if (const char* onl = std::getenv("HY4_HOT_ONLINE"); onl && *onl)
+            hot.online_tokens = std::max(0, std::atoi(onl));
+        if (const char* osw = std::getenv("HY4_HOT_ONLINE_SWAPS"); osw && *osw)
+            hot.online_swaps = std::max(1, std::atoi(osw));
         if (!hot.loaded && prof_in.size() >= n)
             for (int il = 0; il < g.n_layer; ++il) {
                 const uint32_t* c = prof_in.data() + (size_t) il * g.n_expert;
@@ -7880,6 +8090,17 @@ struct Model::Impl {
                     for (int il : touched) {
                         Layer& l = L[(size_t) il];
                         if (ps.on && l.ps_np > 0 && !ps_upload(l, gp, err)) return false;
+                        if (l.fx_on && ps.on && l.ps_mem != nullptr) {
+                            void* dp = nullptr;
+                            CK(cudaHostGetDevicePointer(&dp, l.ps_mem, 0));
+                            std::vector<unsigned long long> hp((size_t) g.n_expert, 0ull);
+                            for (int e = 0; e < g.n_expert; ++e) {
+                                const int q = (size_t) e < l.ps_of.size() ? l.ps_of[(size_t) e] : -1;
+                                hp[(size_t) e] = q >= 0 ? (unsigned long long) ((uint8_t*) dp + (size_t) q * l.blob) : 0ull;
+                            }
+                            CK(cudaMemcpyAsync(l.fx_hptr, hp.data(), sizeof(unsigned long long) * g.n_expert,
+                                               cudaMemcpyHostToDevice, gp.s));
+                        }
                         CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice,
                                            gp.s));
                     }
@@ -8003,14 +8224,6 @@ struct Model::Impl {
             }
         }
 #endif
-        if (a.max_rows > 0 && !iq::set_gate_up(a, s)) {
-            err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run";
-            return false;
-        }
-        part(gp, "experts: gate / up sets", T);
-        for (const int e : fat)
-            if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
-        part(gp, "experts: busy ones as FP16 GEMMs", T);
         iq::SetArgs d = a;
         d.xf = nullptr;
         d.idx = nullptr;
@@ -8019,11 +8232,28 @@ struct Model::Impl {
         d.h = nullptr;
         d.y = gp.sy;
         d.ldo = lat;
-        if (d.max_rows > 0 && !iq::set_down(d, s)) {
-            err = "layer " + std::to_string(l.il) + ": the experts' down sets did not run";
-            return false;
+        bool moe_fused = false;
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_IQ_MMQ)
+        if (fat.empty() && hy4_expert_mmq_enabled(gp.dev) && a.max_rows > 0 && iq::set_moe_mmq(a, d, s)) {
+            moe_fused = true;
+            part(gp, "experts: fused gate / up / down sets", T);
         }
-        part(gp, "experts: down sets", T);
+#endif
+        if (!moe_fused) {
+            if (a.max_rows > 0 && !iq::set_gate_up(a, s)) {
+                err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run";
+                return false;
+            }
+            part(gp, "experts: gate / up sets", T);
+            for (const int e : fat)
+                if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
+            part(gp, "experts: busy ones as FP16 GEMMs", T);
+            if (d.max_rows > 0 && !iq::set_down(d, s)) {
+                err = "layer " + std::to_string(l.il) + ": the experts' down sets did not run";
+                return false;
+            }
+            part(gp, "experts: down sets", T);
+        }
         k::moe_combine(gp.sy, gp.srow, gp.rw, T, nu, lat, gp.latout, s, accumulate);
         part(gp, "experts: combine", T);
         return true;
@@ -8321,7 +8551,7 @@ struct Model::Impl {
                 if (nl.fx_on && nl.gpu == l.gpu && !nl.dense && nl.tpm < 0 && !fetch_ahead(nl, gp, T, err)) return false;
             }
             const bool lane_on = l.partial() && !(fxl && fx.mode == 1);
-            if (!lane_on && lead && !o.profile_out.empty()) {   // (the profile: this layer's routes as well)
+            if (!lane_on && !l.mtp && lead && !o.profile_out.empty()) {   // (the profile: trunk layers' routes only)
                 CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 count_routes(l.il, T);
@@ -8356,7 +8586,7 @@ struct Model::Impl {
             bool routed_early = false;
             const bool ps_use = ps.on && l.gpu >= 0 && (size_t) l.gpu < ps.gpu.size() &&
                                 ps.gpu[(size_t) l.gpu].chunk && T > W && T >= ps.min_T && l.ps_np > 0 && l.tpm < 0;
-            if (ps_use && lead && !o.profile_out.empty()) {
+            if (ps_use && !l.mtp && lead && !o.profile_out.empty()) {
                 CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 count_routes(l.il, T);
@@ -8540,9 +8770,9 @@ struct Model::Impl {
         return ok;
     }
 
-    uint8_t* eg_buf_of(int slot) const { return slot == 2 ? pp.eg3 : (slot == 1 ? pp.eg2 : h_eg); }
-    float* valid_buf_of(int slot) const { return slot == 2 ? pp.valid3 : (slot == 1 ? pp.valid2 : h_valid); }
-    float* egs_buf_of(int slot) const { return slot == 2 ? pp.egs3 : (slot == 1 ? pp.egs2 : h_egs); }
+    uint8_t* eg_buf_of(int slot) const { return slot == 3 ? pp.eg4 : (slot == 2 ? pp.eg3 : (slot == 1 ? pp.eg2 : h_eg)); }
+    float* valid_buf_of(int slot) const { return slot == 3 ? pp.valid4 : (slot == 2 ? pp.valid3 : (slot == 1 ? pp.valid2 : h_valid)); }
+    float* egs_buf_of(int slot) const { return slot == 3 ? pp.egs4 : (slot == 2 ? pp.egs3 : (slot == 1 ? pp.egs2 : h_egs)); }
     bool eg_mod_all_warm(int e) const {
         if (eg_ram_bytes >= eg_bytes || eg_tail_warm.load(std::memory_order_relaxed)) return true;
         if (eg_ram_bytes == 0) return false;
@@ -8771,13 +9001,34 @@ struct Model::Impl {
             err = "MTP eh_proj: a GEMV the kernels do not take";
             return false;
         }
-        k::rmsnorm(mtp_cur, E, T, E, M.attn_norm, g.eps, hg.xa, E, s);
         // (the rows before the wanted ones are there for the block's caches - its attention's rows by position: their
         //  FFN, the experts of every such token, would be read for nothing; a pass with no row wanted - a prompt
         //  chunk's - ends at the caches.  HY4_MTP_FULL=1: every row through the whole block, as before)
         const bool trim = !mtp_full && !dump && !inject;
-        if (trim && want == 0) return attn_core(M, hg, T, p0, err, -1, 0, true);
-        if (!attn_core(M, hg, T, p0, err)) return false;
+        const int A = T > W ? ta() : T;
+        if (A < T) {
+            const int wsi = on == &hm ? 3 : t_pp_stage;
+            wc_reset(true, wsi);
+            for (int r0 = 0; r0 < T; r0 += A) {
+                const int ts = std::min(A, T - r0);
+                Gpu gs = hg;
+                gs.pos = hg.pos + r0;
+                gs.lo = hg.lo + r0;
+                gs.nk = hg.nk + r0;
+                gs.y = hg.y + (size_t) r0 * E;
+                k::rmsnorm(mtp_cur + (size_t) r0 * E, E, ts, E, M.attn_norm, g.eps, gs.xa, E, s);
+                if (!attn_core(M, gs, ts, p0 + r0, err, -1, 0, trim && want == 0)) {
+                    wc_reset(false, wsi);
+                    return false;
+                }
+            }
+            wc_reset(false, wsi);
+            if (trim && want == 0) return true;
+        } else {
+            k::rmsnorm(mtp_cur, E, T, E, M.attn_norm, g.eps, hg.xa, E, s);
+            if (trim && want == 0) return attn_core(M, hg, T, p0, err, -1, 0, true);
+            if (!attn_core(M, hg, T, p0, err)) return false;
+        }
         k::rmsnorm(hg.y, E, T, E, M.post_attn, g.eps, hg.y, E, s);
         k::add(mtp_cur, hg.y, (size_t) T * E, s);
         const int f0 = trim && T <= W ? T - want : 0, Tf = T - f0;   // (the FFN's rows: [f0, T))
@@ -9564,13 +9815,13 @@ struct Model::Impl {
                 say += (say.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(G[a].dev) + " -> CUDA" +
                        std::to_string(G[b].dev) + (host ? " through host memory (" + why[a * n + b] + ")" :
                                                    peer[a * n + b] ? " peer copy (tested)" : " driver copy (tested)");
-                if (!host) continue;
                 Gpu& pa = G[a];
                 Gpu& pb = G[b];
                 if (!pa.ho_out) {
                     CK(cudaSetDevice(pa.dev));
                     CK(cudaEventCreateWithFlags(&pa.ho_out, cudaEventDisableTiming));
                 }
+                if (!host) continue;
                 if (!pb.ho_buf[0]) {
                     CK(cudaSetDevice(pb.dev));
                     for (int h = 0; h < 2; ++h) {
@@ -9594,11 +9845,26 @@ struct Model::Impl {
     bool hand_off(int a, int b, float* dst, const float* src, size_t bytes, std::string& err) {
         Gpu& pa = G[(size_t) a];
         Gpu& pb = G[(size_t) b];
-        CK(cudaStreamSynchronize(pa.s));
         if (xfer.empty() || xfer[(size_t) a * G.size() + (size_t) b] != kXHost) {
+            static const bool sync_ho = [] {
+                const char* e = std::getenv("HY4_SYNC_HANDOFF");
+                return e && *e && std::atoi(e) != 0;
+            }();
+            if (!sync_ho && pa.ho_out != nullptr) {
+                CK(cudaSetDevice(pa.dev));
+                CK(cudaEventRecord(pa.ho_out, pa.s));
+                k::submit(pa.s);
+                CK(cudaSetDevice(pb.dev));
+                CK(cudaStreamWaitEvent(pb.s, pa.ho_out, 0));
+                CK(cudaMemcpyPeerAsync(dst, pb.dev, src, pa.dev, bytes, pb.s));
+                return true;
+            }
+            CK(cudaStreamSynchronize(pa.s));
+            CK(cudaSetDevice(pb.dev));
             CK(cudaMemcpyPeerAsync(dst, pb.dev, src, pa.dev, bytes, pb.s));
             return true;
         }
+        CK(cudaStreamSynchronize(pa.s));
         const char* s8 = (const char*) src;
         char* d8 = (char*) dst;
         size_t piece = 0;
@@ -9649,7 +9915,7 @@ struct Model::Impl {
         if (ps.on) {   // (HY4_PSTREAM: the first passes copied ahead on this thread's GPUs)
             const bool is_pp = pp_live.load(std::memory_order_relaxed);
             for (size_t gi = 0; gi < ps.gpu.size(); ++gi) {
-                if (is_pp && (int) gi == pp.g1) continue;   // (stage 1's GPU is pp_worker's alone)
+                if (is_pp && ((int) gi == pp.g1 || (pp.three && (int) gi == pp.g2))) continue;
                 if (!ps_chunk_gpu(gi, T, err)) return false;
             }
         }
@@ -9757,6 +10023,8 @@ struct Model::Impl {
                     Gpu gs = gp;
                     gs.x = gp.x + (size_t) r0 * hc * E;
                     gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
+                    gs.lo = gp.lo + r0;
+                    gs.nk = gp.nk + r0;
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) return false;
                     if (!attention(l, gs, ts, p0 + r0, err)) return false;
                     if (l.dense && !ffn(l, gs, ts, err)) return false;
@@ -9837,12 +10105,17 @@ struct Model::Impl {
             }
             if (h_top) k::row_top(hg.logits, want, nr, (size_t) nr, r0, h_top + (size_t) tp * W * 2, hg.s);
             // (the rows' parts in one copy: the host's rows n_vocab apart, the device's nr)
-            CK(cudaMemcpy2DAsync(logits_out + r0, sizeof(float) * g.n_vocab, hg.logits, sizeof(float) * nr,
-                                 sizeof(float) * nr, (size_t) want, cudaMemcpyDeviceToHost, hg.s));
+            if (logits_out != nullptr)
+                CK(cudaMemcpy2DAsync(logits_out + r0, sizeof(float) * g.n_vocab, hg.logits, sizeof(float) * nr,
+                                     sizeof(float) * nr, (size_t) want, cudaMemcpyDeviceToHost, hg.s));
         } else if (want > 0) {
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, g.n_vocab)) {
                 err = "output head: a GEMV the kernels do not take";
                 return false;
+            }
+            if (h_top && want <= W) {
+                k::row_top(hg.logits, want, g.n_vocab, (size_t) g.n_vocab, 0, h_top, hg.s);
+                tops_n = want;
             }
             dbg("result_output", -1, hg, hg.logits, (size_t) want, g.n_vocab);
             if (dump) {
@@ -9851,7 +10124,8 @@ struct Model::Impl {
                 std::fprintf(stderr, "DUMP logits[last] %.4f %.4f %.4f ... %.4f %.4f %.4f\n", lr[0], lr[1], lr[2],
                              lr[lr.size() - 3], lr[lr.size() - 2], lr[lr.size() - 1]);
             }
-            CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
+            if (logits_out != nullptr)
+                CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
         }
         if (M.mtp && (T > W || mtp_eager)) {
             if (p0 > mtp_done && !mtp_catch_up(p0, err)) return false;
@@ -9898,32 +10172,34 @@ struct Model::Impl {
     // it reads in the serial loop and each GPU's stream holds its work in the serial loop's order - only the host's
     // interleaving of the two GPUs changes - so the same bits.  HY4_PP unset, or a gate false: the serial loop.
     struct Pp {
-        bool on = false, eg_two = false, host_hop = false;
-        int eg_slots = 1;                // (3 when Engram is present so chunk k+1 preps while k and k-1 run on GPUs)
+        bool on = false, three = false, eg_two = false, host_hop = false;
+        int eg_slots = 1;                // (3 for 2-stage or 4 for 3-stage when Engram is present)
         unsigned said = 0;               // (the serial loop's reasons already noted on stderr, a bit each - pp_note)
-        int g0_head = -1, g0 = -1, g1 = -1; // (stage 0 first GPU [=head_gpu], stage 0 tail GPU, stage 1 GPU)
-        size_t split = 0;                // (L[split]: stage 1's first layer)
-        float* hx = nullptr;             // (the head GPU's copy of stage 1's final state, [Tc][hc][E])
+        int g0_head = -1, g0 = -1, g1 = -1, g2 = -1; // (stage 0 first/tail GPU, stage 1 GPU, optional stage 2 GPU)
+        size_t split0 = 0, split = 0;    // (3-stage: [0,split0), [split0,split), [split,N); 2-stage: [0,split), [split,N))
+        float* hx = nullptr;             // (the head GPU's copy of the final stage's state, [Tc][hc][E])
         float* hop_fwd[2] = {nullptr, nullptr};
+        float* hop_mid[2] = {nullptr, nullptr};
         float* hop_back[2] = {nullptr, nullptr};
         size_t hx_b = 0, host_b = 0;     // (its bytes; the pinned bytes PP added)
-        int* pos[3] = {nullptr, nullptr, nullptr};
+        int* pos[4] = {nullptr, nullptr, nullptr, nullptr};
         int* cpos = nullptr;
-        uint8_t *eg2 = nullptr, *eg3 = nullptr;
+        uint8_t *eg2 = nullptr, *eg3 = nullptr, *eg4 = nullptr;
         float *valid2 = nullptr, *egs2 = nullptr;
         float *valid3 = nullptr, *egs3 = nullptr;
+        float *valid4 = nullptr, *egs4 = nullptr;
         std::unique_ptr<Crew> prep_crew;
         std::vector<void*> pinned;       // (PP's own pinned buffers, freed with the engine)
-        cudaEvent_t ev_s0[2] = {}, ev_copied[2] = {}, ev_out[2] = {}, ev_head[2] = {};
+        cudaEvent_t ev_s0[2] = {}, ev_s1[2] = {}, ev_copied[2] = {}, ev_copied1[2] = {}, ev_out[2] = {}, ev_head[2] = {};
         std::vector<int> cT;
         std::vector<int64_t> cp0;
-        int ready = -1, copied = -1, out = -1, headq = -1;
-        long job = 0, job_done = 0;
-        bool quit = false, fail = false, b_live = false;
+        int ready = -1, ready1 = -1, copied = -1, copied1 = -1, out = -1, headq = -1;
+        long job = 0, job_done = 0, job_done2 = 0;
+        bool quit = false, fail = false, b_live = false, c_live = false;
         std::string err;
         std::mutex mu;
         std::condition_variable cv;
-        std::thread th;
+        std::thread th, th2;
     } pp;
     int eg_wslot = 0;                    // (HY4_PP: the Engram set the lookups write - engram_row)
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
@@ -9958,20 +10234,38 @@ struct Model::Impl {
         if (prof || dump || inject || eg_dump) return off("HY4_PROF / HY4_DUMP / HY4_INJECT / HY4_EG_DUMP");
         if (df.on) return off("the DFly2 drafter");
         if (vis && !vis_lent) return off("a vision tower with non-lent VRAM");
-        // (HY4_PP: when peer/driver copy works, PP copies G[a].x -> G[b].x and G[b].x -> G[head_gpu].hx directly;
-        //  when either hop is kXHost, PP uses double-buffered pinned host hop buffers hop_fwd[2] / hop_back[2])
+        const char* p3_env = std::getenv("HY4_PP_3STAGE");
+        const bool allow_3s = !(p3_env && *p3_env && std::atoi(p3_env) == 0);
+        size_t split0 = 0;
+        bool is_3s = false;
+        if (allow_3s && a != g_first) {
+            while (split0 < split && L[split0].gpu == g_first) ++split0;
+            if (split0 > 0 && split0 < split) {
+                bool clean_mid = true;
+                for (size_t i = split0; i < split; ++i)
+                    if (L[i].gpu != a) clean_mid = false;
+                if (clean_mid) is_3s = true;
+            }
+        }
         {
             const size_t n = G.size();
-            pp.host_hop = (xfer.empty() || xfer[(size_t) a * n + (size_t) b] == kXHost ||
-                           xfer[(size_t) b * n + (size_t) head_gpu] == kXHost);
+            if (is_3s) {
+                pp.host_hop = (xfer.empty() || xfer[(size_t) g_first * n + (size_t) a] == kXHost ||
+                               xfer[(size_t) a * n + (size_t) b] == kXHost ||
+                               xfer[(size_t) b * n + (size_t) head_gpu] == kXHost);
+            } else {
+                pp.host_hop = (xfer.empty() || xfer[(size_t) a * n + (size_t) b] == kXHost ||
+                               xfer[(size_t) b * n + (size_t) head_gpu] == kXHost);
+            }
         }
-        Gpu& ga = G[(size_t) a];
-        Gpu& gb = G[(size_t) b];
+        const int g_s0_tail = is_3s ? g_first : a;
+        const int g_s1 = is_3s ? a : b;
+        const int g_s2 = is_3s ? b : -1;
+        Gpu& ga = G[(size_t) g_s0_tail];
+        Gpu& gb = G[(size_t) g_s1];
         Gpu& hg = G[(size_t) head_gpu];
         const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc;
         pp.hx_b = (size_t) Tc * hc * E * sizeof(float);
-        // hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement),
-        // keeping HY4_PP_KEEP_MB (256 MB default) free
         {
             CK(cudaSetDevice(hg.dev));
             size_t fr = 0, tot = 0;
@@ -9992,12 +10286,18 @@ struct Model::Impl {
             }
             pp.hx = (float*) p;
         }
-        // the pinned buffers: 2 more position slots, the catch-up's, stage 1's FFN buffers (as stage 0's), the Engram
-        // rows' second set where stage 1 holds an Engram layer
-        bool part1 = false;
-        for (size_t i = split; i < L.size(); ++i) {
+        bool part1 = false, part2 = false;
+        const size_t s1_begin = is_3s ? split0 : split;
+        const size_t s1_end = is_3s ? split : L.size();
+        for (size_t i = s1_begin; i < s1_end; ++i) {
             part1 = part1 || L[i].partial();
             pp.eg_two = pp.eg_two || L[i].eg >= 0;
+        }
+        if (is_3s) {
+            for (size_t i = split; i < L.size(); ++i) {
+                part2 = part2 || L[i].partial();
+                pp.eg_two = pp.eg_two || L[i].eg >= 0;
+            }
         }
         bool okp = true;
         auto pin = [&](auto*& p, size_t bytes) {
@@ -10014,39 +10314,49 @@ struct Model::Impl {
         pp.pos[0] = h_pos;
         pin(pp.pos[1], sizeof(int) * 3 * Tc);
         pin(pp.pos[2], sizeof(int) * 3 * Tc);
+        if (is_3s) pin(pp.pos[3], sizeof(int) * 3 * Tc);
         pin(pp.cpos, sizeof(int) * 3 * Tc);
         const StageHost& s0 = sh[0];
-        StageHost& s1 = sh[1];
-        if (s0.h_ids) pin(s1.h_ids, sizeof(int) * Tc * 16);
-        if (s0.h_bounds) pin(s1.h_bounds, sizeof(int) * 1025);
-        if (part1) {
-            if (s0.h_w) pin(s1.h_w, sizeof(float) * Tc * 16);
-            if (s0.h_lat) pin(s1.h_lat, sizeof(float) * Tc * g.n_lat);
-            if (s0.h_cpu) pin(s1.h_cpu, sizeof(float) * Tc * g.n_lat);
-            if (s0.h_pmap) pin(s1.h_pmap, sizeof(int) * g.n_expert);
-            if (s0.h_stage) pin(s1.h_stage, stage_blob * kStage);
-        }
-        pp.eg_slots = pk.eg.modules > 0 ? 3 : 1;
-        if (pp.eg_slots == 3) pp.eg_two = true;
+        auto pin_stage_host = [&](StageHost& sx, bool part_x) {
+            if (s0.h_ids) pin(sx.h_ids, sizeof(int) * Tc * 16);
+            if (s0.h_bounds) pin(sx.h_bounds, sizeof(int) * 1025);
+            if (part_x) {
+                if (s0.h_w) pin(sx.h_w, sizeof(float) * Tc * 16);
+                if (s0.h_lat) pin(sx.h_lat, sizeof(float) * Tc * g.n_lat);
+                if (s0.h_cpu) pin(sx.h_cpu, sizeof(float) * Tc * g.n_lat);
+                if (s0.h_pmap) pin(sx.h_pmap, sizeof(int) * g.n_expert);
+                if (s0.h_stage) pin(sx.h_stage, stage_blob * kStage);
+            }
+        };
+        pin_stage_host(sh[1], part1);
+        if (is_3s) pin_stage_host(sh[2], part2);
+        pp.eg_slots = pk.eg.modules > 0 ? (is_3s ? 4 : 3) : 1;
+        if (pp.eg_slots >= 3) pp.eg_two = true;
         if (pp.eg_two) {
             const size_t egb = (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
                                std::max(1, pk.eg.head_dim);
             pin(pp.eg2, egb);
             pin(pp.valid2, sizeof(float) * Tc);
             if (h_egs) pin(pp.egs2, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
-            if (pp.eg_slots == 3) {
+            if (pp.eg_slots >= 3) {
                 pin(pp.eg3, egb);
                 pin(pp.valid3, sizeof(float) * Tc);
                 if (h_egs) pin(pp.egs3, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
+            }
+            if (pp.eg_slots >= 4) {
+                pin(pp.eg4, egb);
+                pin(pp.valid4, sizeof(float) * Tc);
+                if (h_egs) pin(pp.egs4, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
             }
         }
         if (pp.host_hop) {
             for (int j = 0; j < 2; ++j) {
                 pin(pp.hop_fwd[j], pp.hx_b);
+                if (is_3s) pin(pp.hop_mid[j], pp.hx_b);
                 pin(pp.hop_back[j], pp.hx_b);
             }
         }
-        if (!okp) return off("pinned host memory for stage 1's buffers not given");
+        if (!okp) return off("pinned host memory for PP stage buffers not given");
         for (int j = 0; j < 2; ++j) {
             CK(cudaSetDevice(ga.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_s0[j], cudaEventDisableTiming));
@@ -10054,30 +10364,50 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
             CK(cudaSetDevice(gb.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_copied[j], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
+            if (is_3s) {
+                CK(cudaEventCreateWithFlags(&pp.ev_s1[j], cudaEventDisableTiming));
+                CK(cudaSetDevice(G[(size_t) g_s2].dev));
+                CK(cudaEventCreateWithFlags(&pp.ev_copied1[j], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
+            } else {
+                CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
+            }
         }
         CK(cudaSetDevice(hg.dev));
+        pp.three = is_3s;
         pp.g0_head = g_first;
-        pp.g0 = a;
-        pp.g1 = b;
+        pp.g0 = g_s0_tail;
+        pp.g1 = g_s1;
+        pp.g2 = g_s2;
+        pp.split0 = split0;
         pp.split = split;
         pp.on = true;
-        std::string s0_gpus = "GPU " + std::to_string(G[(size_t) g_first].dev);
-        if (a != g_first) s0_gpus += "+" + std::to_string(ga.dev);
-        char buf[440];
-        std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = %s layers %d-%d + head on GPU %d, stage 1 = GPU %d layers %d-%d, "
-                      "hx %.0f MB own allocation, host stage-1 buffers %.0f MB, %s)", s0_gpus.c_str(), L[0].il,
-                      L[split - 1].il, hg.dev, gb.dev, L[split].il, L.back().il, pp.hx_b / 1048576.0,
-                      pp.host_b / 1048576.0, pp.host_hop ? "host-staged hop" : "P2P");
+        char buf[520];
+        if (is_3s) {
+            std::snprintf(buf, sizeof buf,
+                          "INFO PP: on (3-stage: stage 0 = GPU %d layers %d-%d + head, stage 1 = GPU %d layers %d-%d, "
+                          "stage 2 = GPU %d layers %d-%d, hx %.0f MB own allocation, host stage buffers %.0f MB, %s)",
+                          hg.dev, L[0].il, L[split0 - 1].il, gb.dev, L[split0].il, L[split - 1].il,
+                          G[(size_t) g_s2].dev, L[split].il, L.back().il, pp.hx_b / 1048576.0,
+                          pp.host_b / 1048576.0, pp.host_hop ? "host-staged hop" : "P2P");
+        } else {
+            std::string s0_gpus = "GPU " + std::to_string(G[(size_t) g_first].dev);
+            if (g_s0_tail != g_first) s0_gpus += "+" + std::to_string(ga.dev);
+            std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = %s layers %d-%d + head on GPU %d, stage 1 = GPU %d layers %d-%d, "
+                          "hx %.0f MB own allocation, host stage-1 buffers %.0f MB, %s)", s0_gpus.c_str(), L[0].il,
+                          L[split - 1].il, hg.dev, gb.dev, L[split].il, L.back().il, pp.hx_b / 1048576.0,
+                          pp.host_b / 1048576.0, pp.host_hop ? "host-staged hop" : "P2P");
+        }
         info.push_back(buf);
         return true;
     }
-    // (HY4_PP) the buffers back (a gate failed at the load, or the engine's end) - thread B stopped first
+    // (HY4_PP) the buffers back (a gate failed at the load, or the engine's end) - worker threads stopped first
     void pp_release() {
         pp_stop();
         pp.on = false;
+        pp.three = false;
         pp.host_hop = false;
-        pp.hop_fwd[0] = pp.hop_fwd[1] = pp.hop_back[0] = pp.hop_back[1] = nullptr;
+        pp.hop_fwd[0] = pp.hop_fwd[1] = pp.hop_mid[0] = pp.hop_mid[1] = pp.hop_back[0] = pp.hop_back[1] = nullptr;
         if (pp.hx) {
             cudaSetDevice(G[(size_t) head_gpu].dev);
             cudaFree(pp.hx);
@@ -10087,32 +10417,35 @@ struct Model::Impl {
         pp.pinned.clear();
         pp.host_b = 0;
         for (int j = 0; j < 2; ++j)
-            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_copied[j], &pp.ev_out[j], &pp.ev_head[j]})
+            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_s1[j], &pp.ev_copied[j], &pp.ev_copied1[j], &pp.ev_out[j], &pp.ev_head[j]})
                 if (*e) {
                     cudaEventDestroy(*e);
                     *e = nullptr;
                 }
-        pp.pos[0] = pp.pos[1] = pp.pos[2] = pp.cpos = nullptr;
-        pp.eg2 = pp.eg3 = nullptr;
+        pp.pos[0] = pp.pos[1] = pp.pos[2] = pp.pos[3] = pp.cpos = nullptr;
+        pp.eg2 = pp.eg3 = pp.eg4 = nullptr;
         pp.valid2 = pp.egs2 = nullptr;
         pp.valid3 = pp.egs3 = nullptr;
+        pp.valid4 = pp.egs4 = nullptr;
         pp.eg_two = false;
         pp.eg_slots = 1;
         pp.prep_crew.reset();
-        if (sh[1].h_pmap2) cudaFreeHost(sh[1].h_pmap2);   // (HY4_STREAM_PIPE's, made at its first use)
-        sh[1] = StageHost();
+        for (int si = 1; si <= 2; ++si) {
+            if (sh[si].h_pmap2) cudaFreeHost(sh[si].h_pmap2);
+            sh[si] = StageHost();
+        }
     }
-    // (HY4_PP: the engine's end - for good: quit stays set, every wait wakes on it, no forward pipelines after.
-    //  pp.th is read and written under pp.mu alone - pp_forward makes it there: moved out under the lock, joined after)
     void pp_stop() {
-        std::thread th;
+        std::thread th, th2;
         {
             std::lock_guard<std::mutex> lk(pp.mu);
             pp.quit = true;
             th = std::move(pp.th);
+            th2 = std::move(pp.th2);
         }
         pp.cv.notify_all();
         if (th.joinable()) th.join();
+        if (th2.joinable()) th2.join();
     }
     // (HY4_PP) Model::forward's chunks of n tokens, as its loop makes them: the last the last min(n, Tc) tokens, the
     // ones before it Tc each - the one before the last maybe short (n = 4097: 1 then 4096)
@@ -10207,7 +10540,7 @@ struct Model::Impl {
         }
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
-        const int ws = pp.eg_slots == 3 ? slot : 0;
+        const int ws = pp.eg_slots >= 3 ? slot : 0;
         if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL") && eg_crew) {
             const int nt = eg_crew->size();
             if (eg_willneed_on() && eg_table != nullptr && eg_ram_bytes < eg_bytes &&
@@ -10239,35 +10572,69 @@ struct Model::Impl {
     bool pp_layers(int s, int k, std::string& err) {
         const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
         const int64_t p0 = pp.cp0[(size_t) k];
-        int cur = s ? pp.g1 : pp.g0_head;
-        sh[s].eg_slot = pp.eg_slots == 3 ? (k % 3) : (pp.eg_two ? (k & 1) : 0);
-        const size_t a = s ? pp.split : 0, b = s ? L.size() : pp.split;
+        const int nslots = pp.three ? 4 : 3;
+        int cur = s == 0 ? pp.g0_head : (s == 1 ? pp.g1 : pp.g2);
+        sh[s].eg_slot = pp.eg_slots >= 3 ? (k % pp.eg_slots) : (pp.eg_two ? (k & 1) : 0);
+        size_t a = 0, b = L.size();
+        if (pp.three) {
+            if (s == 0) { a = 0; b = pp.split0; }
+            else if (s == 1) { a = pp.split0; b = pp.split; }
+            else { a = pp.split; b = L.size(); }
+        } else {
+            a = s ? pp.split : 0;
+            b = s ? L.size() : pp.split;
+        }
         for (size_t i = a; i < b; ++i) {
             Layer& l = L[i];
             if (l.gpu != cur) {
                 Gpu& gp_next = G[(size_t) l.gpu];
                 CK(cudaSetDevice(gp_next.dev));
                 if (!hand_off(cur, l.gpu, gp_next.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) return false;
-                CK(cudaMemcpyAsync(gp_next.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp_next.s));
+                CK(cudaMemcpyAsync(gp_next.pos, pp.pos[k % nslots], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp_next.s));
                 cur = l.gpu;
             }
             Gpu& gp = G[(size_t) cur];
-            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;   // (its lookups done: win_begin waited for them)
+            const int A = T > W ? ta() : T;
+            if (A < T) {
+                wc_reset(true);
+                for (int r0 = 0; r0 < T; r0 += A) {
+                    const int ts = std::min(A, T - r0);
+                    Gpu gs = gp;
+                    gs.x = gp.x + (size_t) r0 * hc * E;
+                    gs.pos = gp.pos + r0;
+                    gs.lo = gp.lo + r0;
+                    gs.nk = gp.nk + r0;
+                    if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { wc_reset(false); return false; }
+                    if (!attention(l, gs, ts, p0 + r0, err)) { wc_reset(false); return false; }
+                    if (l.dense && !ffn(l, gs, ts, err)) { wc_reset(false); return false; }
+                    gp.eg_armed = gs.eg_armed;
+                    gp.pf_early_il = gs.pf_early_il;
+                }
+                wc_reset(false);
+                if (!l.dense && !ffn(l, gp, T, err)) return false;
+                continue;
+            }
+            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
             if (!attention(l, gp, T, p0, err)) return false;
             if (!ffn(l, gp, T, err)) return false;
         }
         return true;
     }
-    // (HY4_PP) thread B: stage 1 of each chunk - G[pp.g0].x's copy (its stream after stage 0's), the layers, the final
-    // state into hx on head_gpu (after the head of the chunk before read it)
+    // (HY4_PP) thread B: stage 1 of each chunk (2-stage: straight to hx on head_gpu; 3-stage: middle GPU, feeds stage 2)
     bool pp_chunk1(int k, std::string& err) {
         if (!pp_wait(pp.ready, k)) return false;
         const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
+        const int nslots = pp.three ? 4 : 3;
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& gb = G[(size_t) pp.g1];
         Gpu& hg = G[(size_t) head_gpu];
         CK(cudaSetDevice(gb.dev));
-        CK(cudaMemcpyAsync(gb.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
+        if (pp.three && !pp.host_hop && k >= 1) {
+            if (!pp_wait(pp.copied1, k - 1)) return false;
+            CK(cudaSetDevice(gb.dev));
+            CK(cudaStreamWaitEvent(gb.s, pp.ev_copied1[(k - 1) & 1], 0));
+        }
+        CK(cudaMemcpyAsync(gb.pos, pp.pos[k % nslots], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
         if (pp.host_hop) {
             CK(cudaEventSynchronize(pp.ev_s0[k & 1]));
             CK(cudaMemcpyAsync(gb.x, pp.hop_fwd[k & 1], sizeof(float) * T * hc * E, cudaMemcpyHostToDevice, gb.s));
@@ -10276,11 +10643,25 @@ struct Model::Impl {
             CK(cudaMemcpyPeerAsync(gb.x, gb.dev, ga.x, ga.dev, sizeof(float) * T * hc * E, gb.s));
         }
         CK(cudaEventRecord(pp.ev_copied[k & 1], gb.s));
+        k::submit(gb.s);
         pp_post(pp.copied, k);
         if (ps.on && !ps_chunk_gpu((size_t) pp.g1, T, err)) return false;
         CK(cudaSetDevice(gb.dev));
         if (!pp_layers(1, k, err)) return false;
         CK(cudaSetDevice(gb.dev));
+        if (pp.three) {
+            if (pp.host_hop) {
+                if (k >= 2) {
+                    if (!pp_wait(pp.copied1, k - 2)) return false;
+                    CK(cudaEventSynchronize(pp.ev_copied1[k & 1]));
+                }
+                CK(cudaMemcpyAsync(pp.hop_mid[k & 1], gb.x, sizeof(float) * T * hc * E, cudaMemcpyDeviceToHost, gb.s));
+            }
+            CK(cudaEventRecord(pp.ev_s1[k & 1], gb.s));
+            k::submit(gb.s);
+            pp_post(pp.ready1, k);
+            return true;
+        }
         if (pp.host_hop) {
             if (k >= 2) {
                 if (!pp_wait(pp.headq, k - 2)) return false;
@@ -10295,6 +10676,48 @@ struct Model::Impl {
             CK(cudaMemcpyPeerAsync(pp.hx, hg.dev, gb.x, gb.dev, sizeof(float) * T * hc * E, gb.s));
         }
         CK(cudaEventRecord(pp.ev_out[k & 1], gb.s));
+        k::submit(gb.s);
+        pp_post(pp.out, k);
+        return true;
+    }
+    // (HY4_PP) thread C: stage 2 of each chunk in 3-stage mode - G[pp.g1].x -> G[pp.g2].x, stage 2 layers, -> hx on head_gpu
+    bool pp_chunk2(int k, std::string& err) {
+        if (!pp_wait(pp.ready1, k)) return false;
+        const int T = pp.cT[(size_t) k], E = g.n_embd, hc = g.hc;
+        Gpu& gb = G[(size_t) pp.g1];
+        Gpu& gc = G[(size_t) pp.g2];
+        Gpu& hg = G[(size_t) head_gpu];
+        CK(cudaSetDevice(gc.dev));
+        CK(cudaMemcpyAsync(gc.pos, pp.pos[k % 4], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gc.s));
+        if (pp.host_hop) {
+            CK(cudaEventSynchronize(pp.ev_s1[k & 1]));
+            CK(cudaMemcpyAsync(gc.x, pp.hop_mid[k & 1], sizeof(float) * T * hc * E, cudaMemcpyHostToDevice, gc.s));
+        } else {
+            CK(cudaStreamWaitEvent(gc.s, pp.ev_s1[k & 1], 0));
+            CK(cudaMemcpyPeerAsync(gc.x, gc.dev, gb.x, gb.dev, sizeof(float) * T * hc * E, gc.s));
+        }
+        CK(cudaEventRecord(pp.ev_copied1[k & 1], gc.s));
+        k::submit(gc.s);
+        pp_post(pp.copied1, k);
+        if (ps.on && !ps_chunk_gpu((size_t) pp.g2, T, err)) return false;
+        CK(cudaSetDevice(gc.dev));
+        if (!pp_layers(2, k, err)) return false;
+        CK(cudaSetDevice(gc.dev));
+        if (pp.host_hop) {
+            if (k >= 2) {
+                if (!pp_wait(pp.headq, k - 2)) return false;
+                CK(cudaEventSynchronize(pp.ev_head[k & 1]));
+            }
+            CK(cudaMemcpyAsync(pp.hop_back[k & 1], gc.x, sizeof(float) * T * hc * E, cudaMemcpyDeviceToHost, gc.s));
+        } else {
+            if (k >= 1) {
+                if (!pp_wait(pp.headq, k - 1)) return false;
+                CK(cudaStreamWaitEvent(gc.s, pp.ev_head[(k - 1) & 1], 0));
+            }
+            CK(cudaMemcpyPeerAsync(pp.hx, hg.dev, gc.x, gc.dev, sizeof(float) * T * hc * E, gc.s));
+        }
+        CK(cudaEventRecord(pp.ev_out[k & 1], gc.s));
+        k::submit(gc.s);
         pp_post(pp.out, k);
         return true;
     }
@@ -10304,7 +10727,7 @@ struct Model::Impl {
         std::unique_lock<std::mutex> lk(pp.mu);
         for (;;) {
             pp.cv.wait(lk, [&] { return pp.quit || pp.job != pp.job_done; });
-            if (pp.quit) {   // (a job still pending: cancelled - thread A's last wait ends, its forward fails)
+            if (pp.quit) {
                 if (pp.job != pp.job_done) {
                     pp.fail = true;
                     if (pp.err.empty()) pp.err = "PP: stopped (the engine's end)";
@@ -10329,9 +10752,38 @@ struct Model::Impl {
             pp.cv.notify_all();
         }
     }
-    // (HY4_PP) Model::forward's chunks pipelined: thread A's side - for chunk k its host part (win_begin), stage 0,
-    // then the head of chunk k - 1; the last chunk's head after the loop, then the head's stream drained.  end and
-    // st.tokens moved at the end past the chunks whose heads were seen done (ok_n)
+    void pp_worker2() {
+        t_pp_stage = 2;
+        unpin_this_thread();
+        std::unique_lock<std::mutex> lk(pp.mu);
+        for (;;) {
+            pp.cv.wait(lk, [&] { return pp.quit || pp.job != pp.job_done2; });
+            if (pp.quit) {
+                if (pp.job != pp.job_done2) {
+                    pp.fail = true;
+                    if (pp.err.empty()) pp.err = "PP: stopped (the engine's end)";
+                    pp.job_done2 = pp.job;
+                }
+                pp.c_live = false;
+                pp.cv.notify_all();
+                return;
+            }
+            const long job = pp.job;
+            const int N = (int) pp.cT.size();
+            lk.unlock();
+            std::string e;
+            bool ok = true;
+            for (int k = 0; ok && k < N; ++k) ok = pp_chunk2(k, e);
+            lk.lock();
+            if (!ok) {
+                pp.fail = true;
+                if (pp.err.empty() && !e.empty()) pp.err = e;
+            }
+            pp.job_done2 = job;
+            pp.cv.notify_all();
+        }
+    }
+    // (HY4_PP) Model::forward's chunks pipelined across 2 or 3 stages
     bool pp_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
         const int E = g.n_embd, hc = g.hc;
         (void) hc;
@@ -10343,11 +10795,12 @@ struct Model::Impl {
             cp0.push_back(pos0 + done);
         }
         const int N = (int) cT.size();
+        const int depth = pp.three ? 2 : 1;
+        const int nslots = pp.three ? 4 : 3;
         int ok_n = 0;
         const double t_pp = now_s();
         {
-            // (thread B made and published in one critical section with the quit check)
-            bool made = false;
+            bool made_b = false, made_c = false;
             {
                 std::lock_guard<std::mutex> lk(pp.mu);
                 if (pp.quit) {
@@ -10357,15 +10810,22 @@ struct Model::Impl {
                 if (!pp.th.joinable()) {
                     pp.b_live = true;
                     pp.th = std::thread([this] { pp_worker(); });
-                    made = true;
+                    made_b = true;
+                }
+                if (pp.three && !pp.th2.joinable()) {
+                    pp.c_live = true;
+                    pp.th2 = std::thread([this] { pp_worker2(); });
+                    made_c = true;
                 }
             }
-            if (made)
+            if (made_b && made_c)
+                std::fprintf(stderr, "maya-hy4: PP: threads B and C started (3-stage)\n");
+            else if (made_b)
                 std::fprintf(stderr, "maya-hy4: PP: thread B started\n");
         }
         {
             std::lock_guard<std::mutex> lk(pp.mu);
-            if (pp.quit || !pp.b_live) {
+            if (pp.quit || !pp.b_live || (pp.three && !pp.c_live)) {
                 err = "PP: stopped (the engine's end)";
                 return false;
             }
@@ -10375,17 +10835,18 @@ struct Model::Impl {
             std::lock_guard<std::mutex> lk(pp.mu);
             pp.cT = cT;
             pp.cp0 = cp0;
-            pp.ready = pp.copied = pp.out = pp.headq = -1;
+            pp.ready = pp.ready1 = pp.copied = pp.copied1 = pp.out = pp.headq = -1;
             pp.fail = false;
             pp.err.clear();
             ++pp.job;
+            if (!pp.three) pp.job_done2 = pp.job;
         }
         pp.cv.notify_all();
         Gpu& g0h = G[(size_t) pp.g0_head];
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& hg = G[(size_t) head_gpu];
         const char* ap_env = std::getenv("HY4_PP_ASYNC_PREP");
-        const bool async_prep = (hc >= 3 && imgs.empty() && !(ap_env && *ap_env == '0'));
+        const bool async_prep = (imgs.empty() && !(ap_env && *ap_env == '0'));
         if (async_prep) {
             if (!fetch_sync_slots(err)) {
                 pp_live.store(false);
@@ -10421,7 +10882,7 @@ struct Model::Impl {
                 if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
                 if (ps.on) {
                     for (size_t gi = 0; gi < ps.gpu.size(); ++gi) {
-                        if ((int) gi == pp.g1) continue;
+                        if ((int) gi == pp.g1 || (pp.three && (int) gi == pp.g2)) continue;
                         if (!ps_chunk_gpu(gi, T, err)) return false;
                     }
                 }
@@ -10431,17 +10892,18 @@ struct Model::Impl {
                     CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
                 }
                 CK(cudaSetDevice(g0h.dev));
-                const int slot = k % 3;
+                const int slot = k % nslots;
                 CK(cudaMemcpyAsync(g0h.pos, pp.pos[slot], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
                 CK(cudaMemcpyAsync(g0h.cur, h_x + (size_t) slot * Tc * E, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
                 k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
                 if (k + 1 < N) {
-                    if (k >= 2 && pp.eg_slots == 3) {
-                        CK(cudaSetDevice(G[(size_t) pp.g1].dev));
-                        CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+                    if (k >= depth + 1) {
+                        const int old = k - depth - 1;
+                        CK(cudaSetDevice(hg.dev));
+                        CK(cudaEventSynchronize(pp.ev_head[old & 1]));
                         CK(cudaSetDevice(g0h.dev));
                     }
-                    const int nk = k + 1, nslot = nk % 3;
+                    const int nk = k + 1, nslot = nk % nslots;
                     prep_ok = true;
                     prep_ms = 0.0;
                     prep_err.clear();
@@ -10454,16 +10916,21 @@ struct Model::Impl {
             } else {
                 CK(cudaSetDevice(ga.dev));
                 if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
-                if (k >= 2 && pp.eg_two) CK(cudaEventSynchronize(pp.ev_out[k & 1]));
-                eg_wslot = pp.eg_slots == 3 ? (k % 3) : (pp.eg_two ? (k & 1) : 0);
-                if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % 3])) return false;
+                if (k >= depth + 1 && pp.eg_two) {
+                    const int old = k - depth - 1;
+                    CK(cudaSetDevice(hg.dev));
+                    CK(cudaEventSynchronize(pp.ev_head[old & 1]));
+                    CK(cudaSetDevice(ga.dev));
+                }
+                eg_wslot = pp.eg_slots >= 3 ? (k % pp.eg_slots) : (pp.eg_two ? (k & 1) : 0);
+                if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % nslots])) return false;
                 if (!pp.host_hop && k >= 1) {
                     if (!pp_wait(pp.copied, k - 1)) return false;
                     CK(cudaSetDevice(ga.dev));
                     CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
                 }
                 CK(cudaSetDevice(g0h.dev));
-                CK(cudaMemcpyAsync(g0h.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
+                CK(cudaMemcpyAsync(g0h.pos, pp.pos[k % nslots], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, g0h.s));
                 CK(cudaMemcpyAsync(g0h.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, g0h.s));
                 k::expand_streams(g0h.cur, T, g.hc, E, g0h.x, g0h.s);
             }
@@ -10477,6 +10944,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(pp.hop_fwd[k & 1], ga.x, sizeof(float) * T * hc * E, cudaMemcpyDeviceToHost, ga.s));
             }
             CK(cudaEventRecord(pp.ev_s0[k & 1], ga.s));
+            k::submit(ga.s);
             pp_post(pp.ready, k);
             return true;
         };
@@ -10498,7 +10966,7 @@ struct Model::Impl {
             } else {
                 CK(cudaStreamWaitEvent(hg.s, pp.ev_out[k & 1], 0));
             }
-            int* const hp = pp.pos[k % 3];
+            int* const hp = pp.pos[k % nslots];
             CK(cudaMemcpyAsync(hg.pos, hp, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
             pp_hpos = hp;
             const bool okh = head_tail(ids + off[(size_t) k], cT[(size_t) k], cp0[(size_t) k], w, logits_out, err, pp.hx);
@@ -10506,19 +10974,22 @@ struct Model::Impl {
             if (!okh) return false;
             CK(cudaSetDevice(hg.dev));
             CK(cudaEventRecord(pp.ev_head[k & 1], hg.s));
+            k::submit(hg.s);
             pp_post(pp.headq, k);
             return true;
         };
         auto run = [&]() -> bool {
             for (int k = 0; k < N; ++k) {
                 if (!stage0(k)) return false;
-                if (k >= 1 && !head_k(k - 1, 0)) return false;
+                if (k >= depth && !head_k(k - depth, 0)) return false;
                 if (k::errors()) {
                     err = "a kernel failed (above)";
                     return false;
                 }
             }
-            if (!head_k(N - 1, want)) return false;
+            for (int hk = std::max(0, N - depth); hk < N; ++hk) {
+                if (!head_k(hk, hk + 1 == N ? want : 0)) return false;
+            }
             CK(cudaSetDevice(hg.dev));
             CK(cudaStreamSynchronize(hg.s));
             if (k::errors()) {
@@ -10536,12 +11007,15 @@ struct Model::Impl {
         if (!ok) pp_failed(err);
         {
             std::unique_lock<std::mutex> lk(pp.mu);
-            pp.cv.wait(lk, [&] { return pp.job_done == pp.job || !pp.b_live; });
-            if (pp.fail || pp.job_done != pp.job) ok = false;
+            pp.cv.wait(lk, [&] {
+                return (pp.job_done == pp.job || !pp.b_live) &&
+                       (!pp.three || pp.job_done2 == pp.job || !pp.c_live);
+            });
+            if (pp.fail || pp.job_done != pp.job || (pp.three && pp.job_done2 != pp.job)) ok = false;
             if (!ok && !pp.err.empty()) err = pp.err;
         }
         if (!ok) {
-            for (int gi : {pp.g0_head, pp.g0, pp.g1}) {
+            for (int gi : {pp.g0_head, pp.g0, pp.g1, pp.g2}) {
                 if (gi < 0) continue;
                 Gpu& gq = G[(size_t) gi];
                 cudaSetDevice(gq.dev);
@@ -10554,14 +11028,16 @@ struct Model::Impl {
         eg_wslot = 0;
         sh[0].eg_slot = 0;
         pp_hpos = nullptr;
-        Stats& s1 = sh[1].st;   // (stage 1's counts into the engine's)
-        st.engram_ms += s1.engram_ms;
-        st.experts += s1.experts;
-        st.cpu_experts += s1.cpu_experts;
-        st.cpu_ms += s1.cpu_ms;
-        st.streamed += s1.streamed;
-        st.stream_ms += s1.stream_ms;
-        s1 = Stats();
+        for (int si = 1; si <= 2; ++si) {
+            Stats& sx = sh[si].st;
+            st.engram_ms += sx.engram_ms;
+            st.experts += sx.experts;
+            st.cpu_experts += sx.cpu_experts;
+            st.cpu_ms += sx.cpu_ms;
+            st.streamed += sx.streamed;
+            st.stream_ms += sx.stream_ms;
+            sx = Stats();
+        }
         for (int k = 0; k < ok_n; ++k) {   // (the serial loop's end and st.tokens: the chunks seen done)
             end = cp0[(size_t) k] + cT[(size_t) k];
             st.tokens += cT[(size_t) k];
@@ -11217,7 +11693,7 @@ struct Model::Impl {
                 return false;
             }
         // (every part's tops in: the members' before their counters, the head GPU's before its stream's end)
-        tops_n = ok && h_top != nullptr && head_tp && want > 0 && want <= W ? want : 0;
+        tops_n = ok && h_top != nullptr && want > 0 && want <= W ? want : 0;
         if (tp_prof) {
             tp_post_s[pq] += now_s() - tp_t0;
             double lat = 0, mx = 0, sum = 0;
@@ -11277,9 +11753,15 @@ Model::~Model() {
 // launch), cuBLAS's start and the buffers made at their first use; then the state as loaded - position 0, no tokens,
 // the MTP cache empty, the counts as they were
 bool Model::load(const Options& o, std::string& err) {
-    // (HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)
-    if (const char* as = std::getenv("HY4_ATTN_SUB"))
-        m->attn_sub = !o.mtp && o.gpus.size() <= 1 && o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
+    // (HY4_ATTN_SUB: attention/Engram/lead-dense scratch sub-chunking, supported across single-GPU, layer-split, HY4_PP, and MTP)
+    if (const char* as = std::getenv("HY4_ATTN_SUB")) {
+        if (*as != '\0' && std::strcmp(as, "auto") != 0)
+            m->attn_sub = o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
+#if defined(MAYA_USE_HIP)
+        else if (o.tp <= 1)
+            m->attn_sub = 512;
+#endif
+    }
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
@@ -11446,11 +11928,11 @@ bool Model::load(const Options& o, std::string& err) {
                       per[0].c_str(), x.fx.ms[1], per[1].c_str(), x.fx.ms[2], kmix, per[2].c_str(), c_ms * 1e3, miss,
                       kept ? "remembered in" : "not remembered:", x.fx.file.c_str());
         x.info.push_back(buf);
-        if (hot) {   // (as the starts after: on with the lane, off with the fetch)
+        if (hot) {   // (as the starts after: on with the lane or staging-only fetch, off only when fetch's own cache mutates slots)
             x.hot.want = false;
-            x.hot.on = best == 0;
+            x.hot.on = best == 0 || !x.fx.cache;
             x.hot.quiet = false;
-            if (best != 0)
+            if (!x.hot.on)
                 x.info.push_back("INFO HY4_HOT: off with the GPU fetch (the fetch's own cache follows the routing)");
         }
         if (best == 0 && !x.fetch_release(err)) {   // (the lane: as the starts after - no copies)
@@ -12103,6 +12585,9 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     if (m->hot.on && !m->hot.quiet) {
         m->hot_settle(pos0);
         if (n <= W) {
+            if (m->hot.online_tokens > 0 && m->hot.win_tokens >= m->hot.online_tokens) {
+                if (!m->hot_rebalance(m->hot.online_swaps, err)) return false;
+            }
             m->hot.rec = true;
             m->hot.pend_pos = pos0;
             m->hot.pend_T = n;

@@ -3,7 +3,7 @@
 AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / RX 6800 / 6900 / PRO V620) 및 **AVX2 전용 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~110 GiB RAM, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 최고 성능으로 실행하기 위한 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
 
 - 업스트림 **`v1.1.84`** 기반으로 **Hy4-Flash (`maya-hy4`, `ds4_iq`)** RDNA2·멀티-GPU·메모리 계층 최적화만 집중 적용했으며, **GLM-5.3 엔진(`maya`), `maya.py`, `serve/server.py`는 업스트림 `v1.1.84` 원본 그대로 유지**합니다.
-- 실측 벤치마크 전체 기록(총 34회): [`rdna2_benchmark/README.md`](../rdna2_benchmark/README.md)
+- 실측 벤치마크 전체 기록(총 39회): [`rdna2_benchmark/README.md`](../rdna2_benchmark/README.md) (`Hy4-Flash-Maya-L IQ4_XS` 64K 표준 PP **`868.7 tok/s`**, 64K Needle PP **`820.8 tok/s`**, Short TG **`46.3 tok/s`**, 64K 256-tok TG **`43.1 tok/s`**)
 
 ---
 

@@ -13,7 +13,7 @@
 This fork builds on upstream **[Project Maya](https://github.com/mw00/project-maya)** (`v1.1.84`, created by Peasant Smith [@mw00](https://github.com/mw00) and co-maintained with [@needmorevram](https://github.com/needmorevram)) to add RDNA2 (`gfx1030`) GPU kernel, multi-GPU pipeline, memory-hierarchy, and AVX2 host optimizations for **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)** on **AMD Radeon RX 6950 XT 16 GB + 2× Radeon PRO W6800 32 GB** with NVMe SSDs and AVX2-only host CPUs (e.g. Haswell Xeon without AVX-512). Upstream `v1.1.84` **GLM-5.3** code is kept unmodified in this release.
 
 - **Deployment & Unraid guide**: [docs/DOCKER_GFX1030.md](docs/DOCKER_GFX1030.md)
-- **Full RDNA2 (`gfx1030`) benchmark archive (34 runs across 8 milestones)**: [rdna2_benchmark/README.md](rdna2_benchmark/README.md)
+- **Full RDNA2 (`gfx1030`) benchmark archive (39 runs across 9 milestones)**: [rdna2_benchmark/README.md](rdna2_benchmark/README.md) (`Hy4-Flash-Maya-L IQ4_XS`: **868.7 tok/s** 64K PP, **820.8 tok/s** 64K Needle PP, **46.3 tok/s** Short TG, **96.77%** effective VRAM expert hit rate)
 - **Upstream full documentation**: [docs/README.md](docs/README.md)
 
 ---

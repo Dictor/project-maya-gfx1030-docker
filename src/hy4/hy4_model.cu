@@ -484,6 +484,12 @@ struct Layer {
     int *fgen = nullptr, *miss = nullptr, *hset = nullptr, *hdrop = nullptr, *hcount = nullptr, *mcount = nullptr;
     float* pooled = nullptr;     // the indexer's pooled keys [max_ctx / kpool][ix_dim]
     float* ivg = nullptr;        // ... and each position's value | gate [ring][2 ix_dim]
+    struct KvSlot {
+        uint16_t* kv = nullptr;
+        float* pooled = nullptr;
+        float* ivg = nullptr;
+    };
+    std::vector<KvSlot> kv_slots;   // (--parallel N: N independent VRAM KV slots; slot 0 is active initially)
     size_t bytes = 0;            // (the plan: its VRAM)
 };
 
@@ -1006,6 +1012,22 @@ struct Model::Impl {
     // the lowest position the sliding-window rings (and hring) may still hold: a rewind moves `end` back, but the
     // slots of the positions below the old end - ring were overwritten when the sequence was read (#1091)
     int64_t ring_lo = 0;
+    // --parallel N: per-slot conversation state (hring + scalars + vectors), swapped in O(1) by select_slot()
+    struct ConvSlot {
+        float* hring = nullptr;
+        int64_t end = 0;
+        int64_t mtp_done = 0;
+        int64_t ring_lo = 0;
+        int64_t mtp_apos = -1;
+        int mtp_atok = -1;
+        std::vector<int> tokens;
+        std::vector<SnapPoint> snaps;
+        std::vector<uint8_t*> snap_host;
+        std::vector<Model::Image> imgs;
+    };
+    std::vector<ConvSlot> conv_slots;
+    int cur_slot = 0;
+    int n_slots() const { return std::max(1, std::min(4, o.parallel)); }
     // restore points (Options::snap_every, hy4_snap.hpp): slot i keeps the point (i + 1) * snap_every - each
     // sliding-window layer's rows of the n_swa positions before it, then the head's state a position before (the MTP
     // block's first input) - in pinned host memory (snap_host[i], snap_bytes; kept once allocated)
@@ -1034,6 +1056,11 @@ struct Model::Impl {
         snap_bytes = b;
         snaps.assign((size_t) (o.max_ctx / o.snap_every), SnapPoint{});
         snap_host.assign(snaps.size(), nullptr);
+        for (int s = 0; s < (int) conv_slots.size(); ++s) {
+            if (s == cur_slot) continue;
+            conv_slots[(size_t) s].snaps.assign(snaps.size(), SnapPoint{});
+            conv_slots[(size_t) s].snap_host.assign(snaps.size(), nullptr);
+        }
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "INFO restore points: every %d positions, %.1f MB each in pinned host memory (%.2f GB at the full "
@@ -1351,6 +1378,11 @@ struct Model::Impl {
             if (p) cudaFreeHost(p);
         for (uint8_t* p : snap_host)
             if (p) cudaFreeHost(p);
+        for (int s = 0; s < (int) conv_slots.size(); ++s) {
+            if (s == cur_slot) continue;
+            for (uint8_t* p : conv_slots[(size_t) s].snap_host)
+                if (p) cudaFreeHost(p);
+        }
         for (Gpu& gp : G)
             for (void* p : {(void*) gp.hs_ids, (void*) gp.hs_stage, (void*) gp.hs_pmap, (void*) gp.hs_pmap2})
                 if (p) cudaFreeHost(p);
@@ -1903,6 +1935,12 @@ struct Model::Impl {
     size_t pool_b() const { return kv_q8 ? 2 : 4; }
     // (the 8-bit rows' kernels take a latent of 512 + 64 values)
     bool kv_q8_rows() const { return g.kv_lora == 512 && g.rope == 64; }
+    // single-slot cache bytes for layer il
+    size_t layer_cache_bytes(int il) const {
+        if (g.swa[(size_t) il]) return (size_t) ring * kv_rb();
+        return ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+               (size_t) ring * 2 * g.ix_dim * pool_b();
+    }
     // every layer's caches at this context, in GB, in 8-bit rows or F16 (the plan's INFO line)
     double cache_gb(bool q8) const {
         const double rb = q8 ? (double) k::kv_q8_row_bytes(g.kv_lora, g.rope) : (double) g.kv_row() * 2, pb = q8 ? 2 : 4;
@@ -1911,7 +1949,7 @@ struct Model::Impl {
             b += g.swa[(size_t) il] ? ring * rb
                                     : (double) ix_rows_bytes((size_t) rb) + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pb +
                                           (double) ring * 2 * g.ix_dim * pb;
-        return b / 1e9;
+        return b * (double) n_slots() / 1e9;
     }
     // a layer's VRAM without its routed experts (its dense matrices and caches), and an expert's (its blob)
     size_t dense_bytes(int il) const {
@@ -1920,10 +1958,7 @@ struct Model::Impl {
         for (const auto& [n, t] : pk.t)
             if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos)
                 b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
-        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
-        else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                 (size_t) ring * 2 * g.ix_dim * pool_b();
+        b += layer_cache_bytes(il) * (size_t) n_slots();
         return b;
     }
     size_t expert_bytes(int il) const {
@@ -1943,10 +1978,7 @@ struct Model::Impl {
                 if (il < g.n_layer && t.type == "BF16" && n.find("_exps.") == std::string::npos) b += t.bytes;
             }
         // caches
-        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
-        else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                 (size_t) ring * 2 * g.ix_dim * pool_b();
+        b += layer_cache_bytes(il) * (size_t) n_slots();
         return b;
     }
     // the buffers a GPU allocates for a forward (scratch()): the chunk's activations (Tc rows), the token path's int8
@@ -2287,7 +2319,8 @@ struct Model::Impl {
             if (to && type_id(to->type) != kBF16)
                 dhead = (double) to->n(1) * (double) iq::row_bytes(iq::kQ4_K, g.n_embd);
         }
-        return base + dhead + mtp_rows_bytes(Tc, g.n_embd);
+        const double extra_kv = n_slots() > 1 ? 0.44 * (double) (n_slots() - 1) * (double) layer_cache_bytes(g.n_layer) : 0.0;
+        return base + extra_kv + dhead + mtp_rows_bytes(Tc, g.n_embd);
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
@@ -2659,7 +2692,7 @@ struct Model::Impl {
         }
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                        (double) ring * g.n_embd * 4;   // (the states' ring)
+                        (double) ring * g.n_embd * 4 * (double) n_slots();   // (the states' ring per slot)
         head_b += draft_plan_bytes();
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
@@ -3071,7 +3104,7 @@ struct Model::Impl {
         // =k: k units each), fewer where its VRAM (beyond the head's on the main GPU) holds fewer
         const Tensor* ot0 = pk.get("output.weight");
         double head_b0 = (ot0 ? (double) ot0->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                         (double) ring * g.n_embd * 4;
+                         (double) ring * g.n_embd * 4 * (double) n_slots();
         head_b0 += draft_plan_bytes();
         if (own) head_b0 += (double) scratch_bytes();   // (the MTP pass's own scratch: a whole chunk's buffers)
         double exp_all = 0;   // (every routed expert's bytes)
@@ -3128,17 +3161,14 @@ struct Model::Impl {
                 b += ex ? (experts ? (double) t.bytes * expert_share(il, 1) * 1.02 + 4096 : 0.0)
                         : sp ? (double) t.bytes / N * 1.02 + 4096 : (double) t.bytes * (half ? 0.5 : 1.0) + 256;
             }
-            if (g.swa[(size_t) il]) b += (double) ring * kv_rb();
-            else
-                b += (double) ix_rows_bytes() + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                     (double) ring * 2 * g.ix_dim * pool_b();
+            b += (double) layer_cache_bytes(il) * (double) n_slots();
             return b;
         };
         double need = 0;
         for (int il = 0; il < g.n_layer; ++il) need += member_bytes(il, true);
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                        (double) ring * g.n_embd * 4;
+                        (double) ring * g.n_embd * 4 * (double) n_slots();
         head_b += draft_plan_bytes();
         if (own) head_b += (double) scratch_bytes();
         head_tp = false;
@@ -4125,10 +4155,19 @@ struct Model::Impl {
     }
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
+        const int ns = n_slots();
         if (l.swa) {
             l.ring = ring;
-            if (!gp.alloc(l.kv, (size_t) ring * kv_rb() / 2, err)) return false;
+            l.kv_slots.resize((size_t) ns);
+            for (int s = 0; s < ns; ++s) {
+                if (!gp.alloc(l.kv_slots[(size_t) s].kv, (size_t) ring * kv_rb() / 2, err)) return false;
+            }
+            l.kv = l.kv_slots[0].kv;
         } else if (kv_res() > 0) {
+            if (ns > 1) {
+                err = "--parallel > 1 does not support KV streaming (use a smaller --max-context or --parallel 1)";
+                return false;
+            }
             l.ring = 0;
             l.res = kv_res();
             l.hi = 0;
@@ -4151,11 +4190,19 @@ struct Model::Impl {
             }
         } else {
             l.ring = 0;
-            if (!gp.alloc(l.kv, (size_t) o.max_ctx * kv_rb() / 2, err) ||
-                !gp.alloc(l.pooled, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() / 4, err) ||
-                !gp.alloc(l.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
-                return false;
-            CK(cudaMemset(l.pooled, 0, (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()));
+            l.kv_slots.resize((size_t) ns);
+            const size_t pb_bytes = (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b();
+            for (int s = 0; s < ns; ++s) {
+                auto& ks = l.kv_slots[(size_t) s];
+                if (!gp.alloc(ks.kv, (size_t) o.max_ctx * kv_rb() / 2, err) ||
+                    !gp.alloc(ks.pooled, pb_bytes / 4, err) ||
+                    !gp.alloc(ks.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
+                    return false;
+                CK(cudaMemset(ks.pooled, 0, pb_bytes));
+            }
+            l.kv = l.kv_slots[0].kv;
+            l.pooled = l.kv_slots[0].pooled;
+            l.ivg = l.kv_slots[0].ivg;
         }
         return true;
     }
@@ -4452,6 +4499,14 @@ struct Model::Impl {
             Tc = std::max(W, c);
             ring = (int) std::min<int64_t>(o.max_ctx, (int64_t) g.n_swa + std::max(o.ring_slack, Tc));
         };
+        o.parallel = std::max(1, std::min(4, o.parallel));
+        if (o.parallel > 1) {
+            if (o.kv_streaming > 0 || o.kv_resident > 0) {
+                err = "--parallel > 1 does not support KV streaming";
+                return false;
+            }
+            o.kv_streaming = 0;
+        }
         const bool chunk_auto = o.prefill_chunk <= 0;
         set_chunk(chunk_auto ? kChunkBase : o.prefill_chunk);
         kv_q8 = o.kv == 1;
@@ -4941,8 +4996,20 @@ struct Model::Impl {
         if (!head_ok || !f32(hg, "output_norm.weight", out_norm, err, g.n_embd) ||
             !hc_fn(hg, "output_hc_fn.weight", hh_fn, err, g.hc) ||
             !f32(hg, "output_hc_base.weight", hh_base, err, g.hc) || !f32(hg, "output_hc_scale.weight", hh_scale, err, 1) ||
-            !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err) || !hg.alloc(hring, (size_t) ring * g.n_embd, err))
+            !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err))
             return false;
+        conv_slots.assign((size_t) n_slots(), ConvSlot{});
+        cur_slot = 0;
+        for (int s = 0; s < n_slots(); ++s) {
+            if (!hg.alloc(conv_slots[(size_t) s].hring, (size_t) ring * g.n_embd, err)) return false;
+        }
+        hring = conv_slots[0].hring;
+        if (n_slots() > 1) {
+            char pbuf[192];
+            std::snprintf(pbuf, sizeof pbuf, "INFO parallel: %d independent VRAM KV slots (%.2f GB total KV)",
+                          n_slots(), cache_gb(kv_q8));
+            info.push_back(pbuf);
+        }
         if (!h_top && !std::getenv("HY4_ROW_TOP_HOST")) {
             CK(cudaSetDevice(hg.dev));
             CK(cudaHostAlloc(&h_top, sizeof(float) * 2 * W * (size_t) (tp + 1), cudaHostAllocMapped | cudaHostAllocPortable));
@@ -12713,6 +12780,7 @@ std::string draft_key(const Options& o) {
                   o.kv_streaming, (long long) o.kv_resident, o.vision ? 1 : 0, split.c_str(), o.gpu_fetch.c_str(),
                   hot ? hot : "");
     d += buf;
+    if (o.parallel > 1) d += " parallel " + std::to_string(o.parallel);
     return q4x_memo_key(d, o.cpu_threads);
 }
 int Model::late_check(bool loaded) {
@@ -12792,5 +12860,67 @@ const Stats& Model::stats() const { return m->st; }
 std::vector<std::string> Model::info_lines() const { return m->info; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }
+int Model::parallel() const { return m->n_slots(); }
+int Model::active_slot() const { return m->cur_slot; }
+bool Model::select_slot(int slot, std::string& err) {
+    if (slot < 0 || slot >= m->n_slots()) {
+        err = "invalid KV slot " + std::to_string(slot);
+        return false;
+    }
+    if (slot == m->cur_slot) return true;
+    m->mtp_settle();
+    if (m->hot.on && !m->hot.quiet) m->hot_settle(m->end);
+    for (auto& gp : m->G) {
+        if (gp.s) {
+            cudaError_t e = cudaSetDevice(gp.dev);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(gp.s);
+            if (e != cudaSuccess) {
+                err = std::string("select_slot sync: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+    }
+    auto& cur = m->conv_slots[(size_t) m->cur_slot];
+    cur.hring = m->hring;
+    cur.end = m->end;
+    cur.mtp_done = m->mtp_done;
+    cur.ring_lo = m->ring_lo;
+    cur.mtp_apos = m->mtp_apos;
+    cur.mtp_atok = m->mtp_atok;
+    cur.tokens = std::move(m->tokens);
+    cur.snaps = std::move(m->snaps);
+    cur.snap_host = std::move(m->snap_host);
+    cur.imgs = std::move(m->imgs);
+
+    m->cur_slot = slot;
+    auto& dst = m->conv_slots[(size_t) slot];
+    m->hring = dst.hring;
+    m->end = dst.end;
+    m->mtp_done = dst.mtp_done;
+    m->ring_lo = dst.ring_lo;
+    m->mtp_apos = dst.mtp_apos;
+    m->mtp_atok = dst.mtp_atok;
+    m->tokens = std::move(dst.tokens);
+    m->snaps = std::move(dst.snaps);
+    m->snap_host = std::move(dst.snap_host);
+    m->imgs = std::move(dst.imgs);
+
+    auto swap_l = [&](Layer& l) {
+        if ((size_t) slot < l.kv_slots.size()) {
+            l.kv = l.kv_slots[(size_t) slot].kv;
+            l.pooled = l.kv_slots[(size_t) slot].pooled;
+            l.ivg = l.kv_slots[(size_t) slot].ivg;
+        }
+    };
+    for (Layer& l : m->L) swap_l(l);
+    for (auto& vec : m->TL)
+        for (Layer& l : vec) swap_l(l);
+    if (!m->M.kv_slots.empty()) swap_l(m->M);
+    if (m->df.on) {
+        for (Layer& l : m->df.L)
+            if (l.ext && l.il >= 0 && l.il < (int) m->L.size()) l.kv = m->L[(size_t) l.il].kv;
+    }
+    return true;
+}
 
 }  // namespace hy4

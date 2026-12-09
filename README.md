@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.1.84</code> GLM-5.3 intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.1.84</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.6</code> (also tagged <code>:1.1.84.6</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.1.84.7</code> (also tagged <code>:1.1.84.7</code>, <code>:v1.1.84</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,10 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.6`)
+## What Differs from Upstream `main` (`v1.1.84` → `v1.1.84.7`)
+
+- **Multi-KV-slot interleaved concurrent serving (`--parallel N` / `MAYA_HY4_PARALLEL`)**:
+  - Adds independent VRAM KV slots (`1..4`, default `1`) with O(1) pointer-swap switching (`Model::select_slot`), `READY <max_ctx> stop multi=<N>` protocol support compatible with unmodified upstream `serve/server.py`, chunk-level prefill interleaving, and 1-MTP-round decode round-robin across active requests while keeping full `HY4_PP` speed at `concurrency=1`.
 
 - **Prompt scratch diet (`HY4_ATTN_SUB=512`) & MTP `Q4_K` quantization (`HY4_MTP_Q4K=1`)**:
   - Unlocks `HY4_ATTN_SUB=512` across multi-GPU layer splits, `HY4_PP`, and `MTP` while keeping `--chunk 4096` for MoE batching, and skips redundant `wcache` allocation under `HY4_DENSE_MMQ=1` (~7.5–8.0 GB VRAM saved across 3 GPUs).

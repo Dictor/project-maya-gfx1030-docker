@@ -76,6 +76,7 @@ struct Options {
     bool room_report = false;     // --room-report: say how much less free VRAM each GPU could have had with this start's
                                   // choices unchanged (Model::room_report; the plan only - the start is the same)
     std::string gpu_fetch;        // --gpu-fetch off|auto|gpu|lane|K (empty: HY4_FETCH, else off) - see Impl::Fetch
+    int parallel = 1;             // --parallel N: N independent VRAM KV slots (1..4; default 1) for multi-request serving
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
@@ -178,6 +179,10 @@ public:
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
     int64_t end() const;
+    /// --parallel N: number of independent VRAM KV slots (1..4), active slot index, and O(1) zero-copy slot switch
+    int parallel() const;
+    int active_slot() const;
+    bool select_slot(int slot, std::string& err);
 
     int vocab() const;
     /// Row r of the last forward's logits: its largest value's index (of equals the lowest - the host's argmax), found

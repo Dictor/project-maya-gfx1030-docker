@@ -105,6 +105,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <unordered_set>
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
@@ -417,8 +418,9 @@ struct Lines {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> q;
+    std::unordered_set<int> stop_rids;
     bool eof = false;
-    std::atomic<bool> stop{false}, wrap{false};
+    std::atomic<bool> stop{false}, stop_all{false}, wrap{false};
     void start() {
         std::thread([this] {
             std::string buf;
@@ -431,11 +433,25 @@ struct Lines {
                     std::string l = buf.substr(0, nl);
                     buf.erase(0, nl + 1);
                     if (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
+                    if (l == "STOP" || l == "PAUSE") {
                         stop.store(true);
+                        stop_all.store(true);
+                        cv.notify_one();
                         continue;
                     }
-                    if (l == "WRAP") {
+                    if (l.rfind("STOP ", 0) == 0 || l.rfind("PAUSE ", 0) == 0) {
+                        const int rid = std::atoi(l.c_str() + (l[0] == 'S' ? 5 : 6));
+                        stop.store(true);
+                        if (rid > 0) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            stop_rids.insert(rid);
+                        } else {
+                            stop_all.store(true);
+                        }
+                        cv.notify_one();
+                        continue;
+                    }
+                    if (l == "WRAP" || l.rfind("WRAP ", 0) == 0) {
                         wrap.store(true);
                         continue;
                     }
@@ -457,9 +473,30 @@ struct Lines {
         q.pop_front();
         return true;
     }
+    bool try_pop(std::string& out) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (q.empty()) return false;
+        out = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+    bool has_pending() {
+        std::lock_guard<std::mutex> lk(mu);
+        return !q.empty() || eof;
+    }
+    bool is_stopped(int rid) {
+        if (stop_all.load()) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        return stop_rids.count(rid) > 0;
+    }
+    void clear_stop(int rid) {
+        std::lock_guard<std::mutex> lk(mu);
+        stop_rids.erase(rid);
+    }
 };
 
-bool parse_gen(const std::string& line, Req& r) {
+bool parse_gen(const std::string& line, Req& r, int* rid_out = nullptr) {
+    if (rid_out) *rid_out = 0;
     const bool geni = line.rfind("GENI ", 0) == 0;
     std::istringstream is(line.substr(geni ? 5 : 4));
     if (!(is >> r.max_new)) return false;
@@ -487,6 +524,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
+        else if (k == "rid" && rid_out) *rid_out = std::atoi(v.c_str());
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -1167,10 +1205,14 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
-    std::printf("READY %lld stop\n", (long long) m.max_ctx());
+    const int n_par = m.parallel();
+    if (n_par > 1)
+        std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), n_par);
+    else
+        std::printf("READY %lld stop\n", (long long) m.max_ctx());
     std::fflush(stdout);
     std::fprintf(stderr, "maya hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
-                         "QUIT\n");
+                         "QUIT (parallel=%d)\n", n_par);
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1178,9 +1220,6 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     //  is still being torn down - a Lines on this stack would be gone by then and its mutex with it)
     Lines& in = *new Lines;
     in.start();
-    std::vector<int> state;   // the tokens in the caches, positions 0 ..
-    bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
-    std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
     struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
         void* p;
         bool on;
@@ -1190,6 +1229,490 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     };
     std::vector<float> lg((size_t) m.vocab());
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
+    if (n_par > 1) {
+        // Multi-KV-slot interleaved serving (--parallel N, N >= 2):
+        // - N independent VRAM KV caches swapped in O(1) via Model::select_slot()
+        // - concurrency=1: runs HY4_PP pipelined prefill (up to 4 chunks at a time) & zero slot-switch overhead
+        // - concurrency>=2: chunk-level prefill interleaving + 1-MTP-round decode round-robin
+        struct PSlot {
+            int id = 0;
+            std::vector<int> state;
+            bool dirty = false;
+            std::vector<Held> held;
+            unsigned long long last_used = 0;
+            enum Phase { IDLE, PREFILL, DECODE } phase = IDLE;
+            int rid = 0;
+            Req r;
+            size_t from = 0, body = 0, a = 0;
+            double t0 = 0, t1 = 0;
+            std::mt19937_64 rng;
+            long long produced = 0;
+            const char* finish = "length";
+            bool in_think = false;
+            int tok = -1;
+            long long d_off = 0, d_acc = 0;
+            long long ex0 = 0, cpu0 = 0;
+            double eg0 = 0;
+            Extra extra;
+            bool spec = false;
+            bool greedy_fast = false;
+            float floor = 0.55f;
+        };
+        std::vector<PSlot> pslots((size_t) n_par);
+        for (int i = 0; i < n_par; ++i) pslots[(size_t) i].id = i;
+        std::vector<float> lgw(m.has_draft() && n_draft > 0 ? (size_t) (n_draft + n_more + 1) * m.vocab() : 0);
+        Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
+        Weights wts;
+        std::vector<int> drafts;
+        std::vector<float> confs;
+        std::deque<std::string> deferred;
+        unsigned long long counter = 0, use_tick = 0;
+        bool quitting = false;
+        const int C = std::max(1, m.chunk());
+        static const bool last_alone = [] {
+            const char* e = std::getenv("HY4_LAST_ALONE");
+            return !(e && *e && std::atoi(e) == 0);
+        }();
+        static const bool lh_env = [] {
+            const char* e = std::getenv("HY4_LOGIT_HASH");
+            return e && *e && std::atoi(e) != 0;
+        }();
+
+        auto count_active = [&]() {
+            int n = 0;
+            for (const auto& s : pslots) n += (s.phase != PSlot::IDLE);
+            return n;
+        };
+        auto shared_prefix = [&](const PSlot& s, const std::vector<int>& ids, const std::vector<Pic>& pics) -> size_t {
+            size_t f = 0;
+            while (f < s.state.size() && f + 1 < ids.size() && s.state[f] == ids[f]) ++f;
+            for (const Held& q : s.held)
+                if (q.start < (long long) f &&
+                    std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
+                    f = (size_t) q.start;
+            for (const Pic& x : pics)
+                if (x.start < (long long) f &&
+                    std::none_of(s.held.begin(), s.held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
+                    f = (size_t) x.start;
+            return f;
+        };
+        auto stat_line_s = [&](const PSlot& s) {
+            const double ms = now() * 1e3 - s.t1;
+            const long long d_ex = (long long) m.stats().experts - s.ex0;
+            const long long d_cpu = (long long) m.stats().cpu_experts - s.cpu0;
+            const double d_eg = m.stats().engram_ms - s.eg0;
+            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f",
+                        ms > 0 ? 1000.0 * (double) s.produced / ms : 0.0,
+                        s.produced > 0 ? ms / (double) s.produced : 0.0,
+                        d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
+                        s.produced > 0 ? (double) d_cpu / (double) s.produced : 0.0);
+            if (s.d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld",
+                                         (double) s.d_acc / (double) s.d_off, s.d_acc, s.d_off);
+            std::printf(" engram_ms=%.3f\n", s.produced > 0 ? d_eg / (double) s.produced : 0.0);
+        };
+        auto finish_slot = [&](PSlot& s, const std::string& fail_msg) {
+            std::string serr;
+            (void) m.select_slot(s.id, serr);
+            m.set_images({});
+            if (!fail_msg.empty()) {
+                std::printf("ERR %d %s\n", s.rid, fail_msg.c_str());
+                std::fprintf(stderr, "hy4 [rid=%d slot=%d]: %s\n", s.rid, s.id, fail_msg.c_str());
+                std::fflush(stdout);
+                s.state.clear();
+                s.held.clear();
+                s.dirty = false;
+            } else {
+                const double t2 = now() * 1e3;
+                if (s.phase == PSlot::DECODE) {
+                    if (s.spec && s.d_off > 0)
+                        std::fprintf(stderr, "maya hy4 serve [rid=%d slot=%d]: %s kept %lld of %lld drafts\n",
+                                     s.rid, s.id, m.has_dfly2() ? "DFly2" : "MTP", s.d_acc, s.d_off);
+                    stat_line_s(s);
+                }
+                const long long d_ex = s.phase == PSlot::DECODE ? (long long) m.stats().experts - s.ex0 : 0;
+                const long long d_cpu = s.phase == PSlot::DECODE ? (long long) m.stats().cpu_experts - s.cpu0 : 0;
+                const double p_ms = (s.phase == PSlot::DECODE ? s.t1 : t2) - s.t0;
+                const double d_ms = s.phase == PSlot::DECODE ? t2 - s.t1 : 0.0;
+                std::printf("DONE %d %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", s.rid, s.produced, s.r.ids.size(),
+                            p_ms, d_ms, s.finish, s.d_acc, s.d_off, s.from, std::max(0LL, d_ex - d_cpu),
+                            std::max(0LL, d_ex));
+                std::fflush(stdout);
+                m.answered(std::max<int64_t>(0, (int64_t) s.r.ids.size() + s.produced - 1));
+                std::fprintf(stderr,
+                             "maya hy4 serve [rid=%d slot=%d]: prompt %zu tokens = %zu reused + %zu read in %.0f ms "
+                             "(%.1f tok/s), %lld generated in %.0f ms (%.2f tok/s)\n",
+                             s.rid, s.id, s.r.ids.size(), s.from, s.r.ids.size() - s.from, p_ms,
+                             p_ms > 0 ? 1000.0 * (double) (s.r.ids.size() - s.from) / p_ms : 0.0, s.produced, d_ms,
+                             d_ms > 0 ? 1000.0 * (double) s.produced / d_ms : 0.0);
+            }
+            in.clear_stop(s.rid);
+            s.last_used = ++use_tick;
+            s.phase = PSlot::IDLE;
+            if (count_active() == 0) {
+                std::string perr;
+                if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
+                m.idle();
+            }
+        };
+        auto start_line = [&](const std::string& line) {
+            if (line == "QUIT") {
+                quitting = true;
+                return;
+            }
+            if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+                std::printf("ERR 0 unsupported command '%s' (GEN, GENI, STOP, WRAP and QUIT)\n",
+                            line.substr(0, line.find(' ')).c_str());
+                std::fflush(stdout);
+                return;
+            }
+            (void) m.late_check(false);
+            Req r;
+            int rid = 0;
+            if (!parse_gen(line, r, &rid) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
+                std::printf("ERR %d expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n", rid);
+                std::fflush(stdout);
+                return;
+            }
+            std::string err;
+            std::vector<Pic> pics;
+            if (!r.file.empty() && !read_pics(r.file, pics, err)) {
+                std::printf("ERR %d %s\n", rid, err.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            if ((long long) r.ids.size() + std::max(0LL, r.max_new) > m.max_ctx()) {
+                std::printf("ERR %d the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", rid,
+                            r.ids.size(), r.max_new, (long long) m.max_ctx());
+                std::fflush(stdout);
+                return;
+            }
+            // Pick IDLE slot with the longest matching prefix (tie-break: empty slot, then LRU)
+            int best = -1;
+            size_t best_pref = 0;
+            for (int i = 0; i < n_par; ++i) {
+                if (pslots[(size_t) i].phase != PSlot::IDLE) continue;
+                const size_t pf = shared_prefix(pslots[(size_t) i], r.ids, pics);
+                if (best < 0 || pf > best_pref ||
+                    (pf == best_pref && pslots[(size_t) i].state.empty() && !pslots[(size_t) best].state.empty()) ||
+                    (pf == best_pref && pslots[(size_t) i].state.empty() == pslots[(size_t) best].state.empty() &&
+                     pslots[(size_t) i].last_used < pslots[(size_t) best].last_used)) {
+                    best = i;
+                    best_pref = pf;
+                }
+            }
+            if (best < 0) {
+                deferred.push_back(line);
+                return;
+            }
+            PSlot& s = pslots[(size_t) best];
+            if (!m.select_slot(s.id, err)) {
+                std::printf("ERR %d %s\n", rid, err.c_str());
+                std::fflush(stdout);
+                return;
+            }
+            s.t0 = now() * 1e3;
+            s.rid = rid;
+            s.r = std::move(r);
+            s.from = best_pref;
+            const bool slot_switch = slots.on && !(!s.state.empty() && s.from == s.state.size() && s.state.size() < s.r.ids.size());
+            if (slot_switch) slots.put(s.state, s.held, s.dirty);
+            if (s.from > 0 && !m.resumable((int64_t) s.from)) {
+                const size_t shared = s.from;
+                const int64_t at = m.restore(s.r.ids.data(), (int64_t) s.from, err);
+                s.from = at > 0 ? (size_t) at : 0;
+                if (at > 0)
+                    std::fprintf(stderr, "maya hy4 serve [rid=%d slot=%d]: restore point %zu of %zu shared tokens\n",
+                                 rid, s.id, s.from, shared);
+                else if (!err.empty()) {
+                    std::fprintf(stderr, "maya hy4 serve [rid=%d slot=%d]: restore point: %s - read from 0\n",
+                                 rid, s.id, err.c_str());
+                    err.clear();
+                }
+            }
+            if (slot_switch) {
+                std::vector<Held> want;
+                for (const Pic& x : pics) want.push_back({x.start, x.hash});
+                bool lost = false;
+                const size_t back = slots.take(s.r.ids, want, s.from, s.state, s.held, s.dirty, lost);
+                if (back > 0) s.from = back;
+                else if (lost) s.from = 0;
+            }
+            s.state.resize(s.from);
+            s.held.clear();
+            {
+                std::vector<hy4::Model::Image> rows;
+                const int itok = m.vision() ? m.vision()->image_token : -1;
+                const bool any = !pics.empty() || (itok >= 0 && std::find(s.r.ids.begin(), s.r.ids.end(), itok) != s.r.ids.end());
+                if (any && !picture_rows(m, pics, s.r.ids, s.from, rows, err)) {
+                    std::printf("ERR %d %s\n", rid, err.c_str());
+                    std::fflush(stdout);
+                    s.state.clear();
+                    return;
+                }
+                for (const Pic& x : pics) s.held.push_back({x.start, x.hash});
+                m.set_images(std::move(rows));
+            }
+            const bool alone = s.r.ids.size() - s.from > 1 && last_alone;
+            s.body = alone ? s.r.ids.size() - 1 : s.r.ids.size();
+            s.a = s.from;
+            s.produced = 0;
+            s.finish = "length";
+            s.d_off = s.d_acc = 0;
+            s.extra = Extra{};
+            s.extra.n_more = n_more;
+            s.extra.need = need;
+            s.spec = m.has_draft() && n_draft > 0 && (s.r.spec < 0 || s.r.spec != 0);
+            s.floor = s.r.conf >= 0.0f ? s.r.conf : floor0;
+            s.in_think = s.r.think_budget > 0 && s.r.think_end >= 0;
+            s.phase = PSlot::PREFILL;
+        };
+
+        auto step_prefill = [&](PSlot& s, int n_active) {
+            std::string err;
+            if (in.is_stopped(s.rid)) {
+                s.finish = "cancel";
+                finish_slot(s, "");
+                return;
+            }
+            if (!m.select_slot(s.id, err)) {
+                finish_slot(s, err);
+                return;
+            }
+            // When single active request and no new request waiting: run HY4_PP pipelined batch (up to 4 chunks) for full speed!
+            // When 2+ active (or a new request arrived): run 1 chunk (<= C) so other slots interleave smoothly.
+            const bool solo = (n_active == 1 && deferred.empty() && !in.has_pending());
+            int T = 0;
+            if (solo && s.a < s.body && s.body - s.a > (size_t) C && m.pipelines((int) (s.body - s.a))) {
+                const size_t rem = s.body - s.a;
+                const size_t batch = rem <= (size_t) (4 * C) ? rem : (size_t) (3 * C);
+                T = (int) batch;
+            } else {
+                T = (int) std::min<size_t>((size_t) C, (s.a < s.body ? s.body : s.r.ids.size()) - s.a);
+            }
+            const bool last = s.a + (size_t) T == s.r.ids.size();
+            if (!m.forward(s.r.ids.data() + s.a, T, (int64_t) s.a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
+                finish_slot(s, err);
+                return;
+            }
+            s.state.insert(s.state.end(), s.r.ids.begin() + (long) s.a, s.r.ids.begin() + (long) s.a + T);
+            s.a += (size_t) T;
+            s.dirty = true;
+            const double ms = now() * 1e3 - s.t0;
+            std::printf("PP %d %zu %zu %.1f %.1f %zu\n", s.rid, s.a, s.r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (s.a - s.from) / ms : 0.0, s.from);
+            std::fflush(stdout);
+            if (!last) {
+                if (in.is_stopped(s.rid)) {
+                    s.finish = "cancel";
+                    finish_slot(s, "");
+                }
+                return;
+            }
+            // Prefill done -> transition to DECODE
+            s.t1 = now() * 1e3;
+            ++counter;
+            s.rng.seed(s.r.seed != 0 ? s.r.seed : 0x9E3779B97F4A7C15ull * counter);
+            s.tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), s.r, s.state, m.row_top(0)), s.rng);
+            s.ex0 = (long long) m.stats().experts;
+            s.cpu0 = (long long) m.stats().cpu_experts;
+            s.eg0 = m.stats().engram_ms;
+            s.greedy_fast = m.row_top(0) >= 0 && !(s.r.temperature > 0.0f) && !mm3::sample::penalised(s.r) && !lh_env;
+            s.phase = PSlot::DECODE;
+        };
+
+        auto step_decode = [&](PSlot& s) {
+            std::string err;
+            if (in.is_stopped(s.rid)) {
+                s.finish = "cancel";
+                finish_slot(s, "");
+                return;
+            }
+            if (!m.select_slot(s.id, err)) {
+                finish_slot(s, err);
+                return;
+            }
+            auto emit = [&](int t) -> bool {
+                std::printf("T %d %d\n", s.rid, t);
+                ++s.produced;
+                if (s.in_think && t == s.r.think_end) s.in_think = false;
+                if (s.produced % 8 == 0) stat_line_s(s);
+                std::fflush(stdout);
+                if (std::find(eos.begin(), eos.end(), t) != eos.end()) {
+                    s.finish = "stop";
+                    return false;
+                }
+                return s.produced < s.r.max_new && (int64_t) s.state.size() + 2 < m.max_ctx();
+            };
+            if (s.in_think && (s.produced >= s.r.think_budget || in.wrap.load()) && s.tok != s.r.think_end)
+                s.tok = s.r.think_end;
+            if (!emit(s.tok)) {
+                finish_slot(s, "");
+                return;
+            }
+            const int64_t pos = (int64_t) s.state.size();
+            long long room = std::min<long long>(s.r.max_new - s.produced, m.max_ctx() - pos - 2);
+            if (s.in_think) room = std::min<long long>(room, s.r.think_budget - s.produced);
+            if (s.in_think && in.wrap.load()) room = 0;
+            int k = 0;
+            if (s.spec && room > 0) {
+                if (!m.draft(s.tok, pos, (int) std::min<long long>(room, n_draft + s.extra.now()), s.floor,
+                             drafts, confs, err, n_draft, sure)) {
+                    finish_slot(s, err);
+                    return;
+                }
+                while (k < (int) drafts.size() && confs[(size_t) k] >= s.floor) ++k;
+            }
+            if (k == 0) {
+                s.extra.seen(0, 0, n_draft);
+                if (!m.forward(&s.tok, 1, pos, 1, s.greedy_fast ? nullptr : lg.data(), err)) {
+                    finish_slot(s, err);
+                    return;
+                }
+                s.state.push_back(s.tok);
+                if (plain_sampling(s.r)) {
+                    wts.of(lg.data(), m.vocab(), s.r.temperature, m.row_top(0));
+                    s.tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(s.rng));
+                } else {
+                    s.tok = mm3::sample::draw(row_dist(s.greedy_fast ? nullptr : lg.data(), m.vocab(), s.r, s.state, m.row_top(0)), s.rng);
+                }
+                return;
+            }
+            std::vector<int> win(1, s.tok);
+            win.insert(win.end(), drafts.begin(), drafts.begin() + k);
+            if (!m.forward(win.data(), k + 1, pos, k + 1, s.greedy_fast ? nullptr : lgw.data(), err)) {
+                finish_slot(s, err);
+                return;
+            }
+            s.state.push_back(s.tok);
+            s.d_off += k;
+            const long long acc0 = s.d_acc;
+            bool more = true;
+            int next = -1;
+            const bool plain = plain_sampling(s.r);
+            for (int i = 0; i <= k && more && plain; ++i) {
+                wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), s.r.temperature, m.row_top(i));
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                if (i == k) {
+                    next = wts.draw(u01(s.rng));
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                if (!(u01(s.rng) < wts.p(x))) {
+                    next = wts.draw(u01(s.rng), x);
+                    break;
+                }
+                ++s.d_acc;
+                if (in.is_stopped(s.rid)) {
+                    s.finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (s.in_think && x == s.r.think_end) s.in_think = false;
+                more = emit(x);
+                s.state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && !plain; ++i) {
+                const auto d = row_dist(s.greedy_fast ? nullptr : (lgw.data() + (size_t) i * m.vocab()), m.vocab(),
+                                        s.r, s.state, m.row_top(i));
+                if (i == k) {
+                    next = mm3::sample::draw(d, s.rng);
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                double px = 0;
+                for (const auto& [t, q] : d)
+                    if (t == x) px = q;
+                const bool keep = s.r.temperature > 0.0f ? std::uniform_real_distribution<double>(0.0, 1.0)(s.rng) < px
+                                                         : d[0].first == x;
+                if (!keep) {
+                    next = s.r.temperature > 0.0f ? mm3::sample::draw(d, s.rng, x) : d[0].first;
+                    break;
+                }
+                ++s.d_acc;
+                if (in.is_stopped(s.rid)) {
+                    s.finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (s.in_think && x == s.r.think_end) s.in_think = false;
+                more = emit(x);
+                s.state.push_back(x);
+            }
+            s.extra.seen(k, (int) (s.d_acc - acc0), n_draft);
+            if (!more) {
+                finish_slot(s, "");
+                return;
+            }
+            s.tok = next;
+        };
+
+        int rr = 0;
+        int dec_burst = 0;
+        while (!quitting) {
+            // Pull any pending lines while we have an IDLE slot
+            while (!quitting && count_active() < n_par) {
+                std::string l;
+                if (!deferred.empty()) {
+                    l = std::move(deferred.front());
+                    deferred.pop_front();
+                } else if (!in.try_pop(l)) {
+                    break;
+                }
+                start_line(l);
+            }
+            if (quitting) break;
+            const int n_act = count_active();
+            if (n_act == 0) {
+                in.stop.store(false);
+                in.stop_all.store(false);
+                in.wrap.store(false);
+                std::string l;
+                if (!in.next(l)) break;
+                start_line(l);
+                continue;
+            }
+            // Interleaving policy:
+            // - If any DECODE slot exists alongside a PREFILL slot, give DECODE slots up to 4 rounds (~250 ms)
+            //   between each PREFILL chunk so short/streaming answers stay responsive while prefill makes steady progress.
+            int pick = -1;
+            bool any_dec = false, any_pre = false;
+            for (const auto& s : pslots) {
+                if (s.phase == PSlot::DECODE) any_dec = true;
+                else if (s.phase == PSlot::PREFILL) any_pre = true;
+            }
+            const bool prefer_dec = any_dec && (!any_pre || dec_burst < 4);
+            for (int off = 0; off < n_par; ++off) {
+                const int idx = (rr + off) % n_par;
+                if (pslots[(size_t) idx].phase == PSlot::IDLE) continue;
+                if (prefer_dec && pslots[(size_t) idx].phase != PSlot::DECODE) continue;
+                if (!prefer_dec && any_pre && pslots[(size_t) idx].phase != PSlot::PREFILL) continue;
+                pick = idx;
+                break;
+            }
+            if (pick < 0) continue;
+            rr = (pick + 1) % n_par;
+            if (pslots[(size_t) pick].phase == PSlot::PREFILL) {
+                dec_burst = 0;
+                step_prefill(pslots[(size_t) pick], n_act);
+            } else {
+                ++dec_burst;
+                step_decode(pslots[(size_t) pick]);
+            }
+        }
+        // Persist all dirty VRAM slots to disk on QUIT
+        std::string serr;
+        for (int i = 0; i < n_par - 1; ++i) {
+            if (pslots[(size_t) i].dirty && m.select_slot(i, serr))
+                slots.put(pslots[(size_t) i].state, pslots[(size_t) i].held, pslots[(size_t) i].dirty, " as the engine ended");
+        }
+        if (m.select_slot(n_par - 1, serr))
+            slots.finish(pslots[(size_t) (n_par - 1)].state, pslots[(size_t) (n_par - 1)].held,
+                         pslots[(size_t) (n_par - 1)].dirty);
+        return 0;
+    }
+    std::vector<int> state;   // the tokens in the caches, positions 0 ..
+    bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
+    std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
     unsigned long long counter = 0;
     std::string line, err;
     auto done_cancel = [&](size_t n_ids) {
@@ -2149,6 +2672,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-experts") o.vram_experts = std::atof(next().c_str());
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu-fetch") o.gpu_fetch = next();
+        else if (a == "--parallel") o.parallel = std::max(1, std::min(4, std::atoi(next().c_str())));
         else if (a == "--profile") o.profile = next();
         else if (a == "--tp") {
             const std::string v = next();

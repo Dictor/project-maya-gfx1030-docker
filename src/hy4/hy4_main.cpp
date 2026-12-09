@@ -420,7 +420,7 @@ struct Lines {
     std::deque<std::string> q;
     std::unordered_set<int> stop_rids;
     bool eof = false;
-    std::atomic<bool> stop{false}, stop_all{false}, wrap{false};
+    std::atomic<bool> stop{false}, stop_all{false}, wrap{false}, pending{false};
     void start() {
         std::thread([this] {
             std::string buf;
@@ -436,12 +436,14 @@ struct Lines {
                     if (l == "STOP" || l == "PAUSE") {
                         stop.store(true);
                         stop_all.store(true);
+                        pending.store(true, std::memory_order_relaxed);
                         cv.notify_one();
                         continue;
                     }
                     if (l.rfind("STOP ", 0) == 0 || l.rfind("PAUSE ", 0) == 0) {
                         const int rid = std::atoi(l.c_str() + (l[0] == 'S' ? 5 : 6));
                         stop.store(true);
+                        pending.store(true, std::memory_order_relaxed);
                         if (rid > 0) {
                             std::lock_guard<std::mutex> lk(mu);
                             stop_rids.insert(rid);
@@ -457,11 +459,13 @@ struct Lines {
                     }
                     std::lock_guard<std::mutex> lk(mu);
                     q.push_back(std::move(l));
+                    pending.store(true, std::memory_order_relaxed);
                     cv.notify_one();
                 }
             }
             std::lock_guard<std::mutex> lk(mu);
             eof = true;
+            pending.store(true, std::memory_order_relaxed);
             cv.notify_one();
         }).detach();
     }
@@ -471,13 +475,18 @@ struct Lines {
         if (q.empty()) return false;
         out = std::move(q.front());
         q.pop_front();
+        pending.store(!q.empty() || eof, std::memory_order_relaxed);
         return true;
     }
     bool try_pop(std::string& out) {
         std::lock_guard<std::mutex> lk(mu);
-        if (q.empty()) return false;
+        if (q.empty()) {
+            pending.store(eof, std::memory_order_relaxed);
+            return false;
+        }
         out = std::move(q.front());
         q.pop_front();
+        pending.store(!q.empty() || eof, std::memory_order_relaxed);
         return true;
     }
     bool has_pending() {
@@ -1260,6 +1269,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         };
         std::vector<PSlot> pslots((size_t) n_par);
         for (int i = 0; i < n_par; ++i) pslots[(size_t) i].id = i;
+        m.set_pp_yield(&in.pending);
         std::vector<float> lgw(m.has_draft() && n_draft > 0 ? (size_t) (n_draft + n_more + 1) * m.vocab() : 0);
         Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
         Weights wts;
@@ -1267,7 +1277,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::vector<float> confs;
         std::deque<std::string> deferred;
         unsigned long long counter = 0, use_tick = 0;
-        bool quitting = false;
+        bool quitting = false, retry_deferred = false;
         const int C = std::max(1, m.chunk());
         static const bool last_alone = [] {
             const char* e = std::getenv("HY4_LAST_ALONE");
@@ -1348,6 +1358,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             in.clear_stop(s.rid);
             s.last_used = ++use_tick;
             s.phase = PSlot::IDLE;
+            retry_deferred = true;
             if (count_active() == 0) {
                 std::string perr;
                 if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
@@ -1405,6 +1416,35 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 return;
             }
             PSlot& s = pslots[(size_t) best];
+            if (m.kv_unified()) {
+                const int o_idx = 1 - best;
+                PSlot& os = pslots[(size_t) o_idx];
+                const bool other_act = (os.phase != PSlot::IDLE);
+                const int64_t need = (int64_t) r.ids.size() + std::min<int64_t>(std::max<int64_t>(0, r.max_new), 4096);
+                if (!other_act && need > m.slot_capacity(best) &&
+                    need + (int64_t) os.state.size() > m.max_ctx() && !os.state.empty()) {
+                    if (slots.on && os.dirty && m.select_slot(o_idx, err))
+                        slots.put(os.state, os.held, os.dirty);
+                    os.state.clear();
+                    os.held.clear();
+                    os.dirty = false;
+                    m.clear_slot(o_idx);
+                }
+                if (!m.ensure_slot_capacity(best, need, other_act, err)) {
+                    if (err == "unified_busy") {
+                        deferred.push_back(line);
+                        return;
+                    }
+                    std::printf("ERR %d %s\n", rid, err.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
+                if (!other_act && m.slot_capacity(o_idx) == 0 && !os.state.empty()) {
+                    os.state.clear();
+                    os.held.clear();
+                    os.dirty = false;
+                }
+            }
             if (!m.select_slot(s.id, err)) {
                 std::printf("ERR %d %s\n", rid, err.c_str());
                 std::fflush(stdout);
@@ -1478,24 +1518,32 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 finish_slot(s, err);
                 return;
             }
-            // When single active request and no new request waiting: run HY4_PP pipelined batch (up to 4 chunks) for full speed!
+            // When single active request and no new request waiting: pass full remaining body to HY4_PP 3-stage pipeline!
+            // If a 2nd request or STOP arrives mid-prefill, in.pending flips true and pp_forward yields cleanly at the next chunk.
             // When 2+ active (or a new request arrived): run 1 chunk (<= C) so other slots interleave smoothly.
             const bool solo = (n_active == 1 && deferred.empty() && !in.has_pending());
             int T = 0;
             if (solo && s.a < s.body && s.body - s.a > (size_t) C && m.pipelines((int) (s.body - s.a))) {
-                const size_t rem = s.body - s.a;
-                const size_t batch = rem <= (size_t) (4 * C) ? rem : (size_t) (3 * C);
-                T = (int) batch;
+                T = (int) (s.body - s.a);
             } else {
                 T = (int) std::min<size_t>((size_t) C, (s.a < s.body ? s.body : s.r.ids.size()) - s.a);
             }
-            const bool last = s.a + (size_t) T == s.r.ids.size();
-            if (!m.forward(s.r.ids.data() + s.a, T, (int64_t) s.a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
+            const bool want_last = s.a + (size_t) T == s.r.ids.size();
+            if (m.kv_unified() && (int64_t) (s.a + (size_t) T) > m.slot_capacity(s.id)) {
+                const bool other_act = (pslots[(size_t) (1 - s.id)].phase != PSlot::IDLE);
+                if (!m.ensure_slot_capacity(s.id, (int64_t) (s.a + (size_t) T), other_act, err)) {
+                    finish_slot(s, err == "unified_busy" ? "unified KV pool full while another request is active" : err);
+                    return;
+                }
+            }
+            if (!m.forward(s.r.ids.data() + s.a, T, (int64_t) s.a, want_last ? 1 : 0, want_last ? lg.data() : nullptr, err)) {
                 finish_slot(s, err);
                 return;
             }
-            s.state.insert(s.state.end(), s.r.ids.begin() + (long) s.a, s.r.ids.begin() + (long) s.a + T);
-            s.a += (size_t) T;
+            const size_t done_t = (m.end() > (int64_t) s.a) ? (size_t) (m.end() - (int64_t) s.a) : (size_t) T;
+            const bool last = (s.a + done_t == s.r.ids.size());
+            s.state.insert(s.state.end(), s.r.ids.begin() + (long) s.a, s.r.ids.begin() + (long) s.a + done_t);
+            s.a += done_t;
             s.dirty = true;
             const double ms = now() * 1e3 - s.t0;
             std::printf("PP %d %zu %zu %.1f %.1f %zu\n", s.rid, s.a, s.r.ids.size(), ms,
@@ -1550,7 +1598,32 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 return;
             }
             const int64_t pos = (int64_t) s.state.size();
-            long long room = std::min<long long>(s.r.max_new - s.produced, m.max_ctx() - pos - 2);
+            if (m.kv_unified() && pos + n_draft + n_more + 4 > m.slot_capacity(s.id)) {
+                const int o_idx = 1 - s.id;
+                const bool other_act = (pslots[(size_t) o_idx].phase != PSlot::IDLE);
+                if (!other_act && !pslots[(size_t) o_idx].state.empty() &&
+                    pos + 4096 + (int64_t) pslots[(size_t) o_idx].state.size() > m.max_ctx()) {
+                    if (slots.on && pslots[(size_t) o_idx].dirty && m.select_slot(o_idx, err))
+                        slots.put(pslots[(size_t) o_idx].state, pslots[(size_t) o_idx].held, pslots[(size_t) o_idx].dirty);
+                    pslots[(size_t) o_idx].state.clear();
+                    pslots[(size_t) o_idx].held.clear();
+                    pslots[(size_t) o_idx].dirty = false;
+                    m.clear_slot(o_idx);
+                    (void) m.select_slot(s.id, err);
+                }
+                const int64_t want_cap = std::min(m.max_ctx(), pos + 4096);
+                if (!m.ensure_slot_capacity(s.id, want_cap, other_act, err)) {
+                    if (err == "unified_busy") {
+                        s.finish = "length";
+                        finish_slot(s, "");
+                        return;
+                    }
+                    finish_slot(s, err);
+                    return;
+                }
+            }
+            const int64_t cap_now = m.slot_capacity(s.id);
+            long long room = std::min<long long>(s.r.max_new - s.produced, cap_now - pos - 2);
             if (s.in_think) room = std::min<long long>(room, s.r.think_budget - s.produced);
             if (s.in_think && in.wrap.load()) room = 0;
             int k = 0;
@@ -1649,15 +1722,19 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         int rr = 0;
         int dec_burst = 0;
         while (!quitting) {
-            // Pull any pending lines while we have an IDLE slot
+            // Pull any pending lines while we have an IDLE slot (try deferred once after a slot finishes)
+            if (retry_deferred && !quitting && count_active() < n_par) {
+                retry_deferred = false;
+                const size_t nd = deferred.size();
+                for (size_t di = 0; di < nd && !quitting && count_active() < n_par; ++di) {
+                    std::string l = std::move(deferred.front());
+                    deferred.pop_front();
+                    start_line(l);
+                }
+            }
             while (!quitting && count_active() < n_par) {
                 std::string l;
-                if (!deferred.empty()) {
-                    l = std::move(deferred.front());
-                    deferred.pop_front();
-                } else if (!in.try_pop(l)) {
-                    break;
-                }
+                if (!in.try_pop(l)) break;
                 start_line(l);
             }
             if (quitting) break;
@@ -2673,6 +2750,12 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu-fetch") o.gpu_fetch = next();
         else if (a == "--parallel") o.parallel = std::max(1, std::min(4, std::atoi(next().c_str())));
+        else if (a == "--kv-unified") {
+            const std::string v = next();
+            if (v == "on" || v == "1" || v == "true") o.kv_unified = 1;
+            else if (v == "off" || v == "0" || v == "false") o.kv_unified = 0;
+            else o.kv_unified = -1;
+        }
         else if (a == "--profile") o.profile = next();
         else if (a == "--tp") {
             const std::string v = next();

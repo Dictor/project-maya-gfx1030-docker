@@ -459,6 +459,7 @@ if family == "hy4":
     for env_k, flag in (
         ("MAYA_HY4_CHUNK", "--chunk"),
         ("MAYA_HY4_PARALLEL", "--parallel"),
+        ("MAYA_HY4_KV_UNIFIED", "--kv-unified"),
         ("MAYA_HY4_CPU_THREADS", "--cpu-threads"),
         ("MAYA_HY4_VRAM_EXPERTS", "--vram-experts"),
         ("MAYA_HY4_SNAP_EVERY", "--snap-every"),

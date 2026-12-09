@@ -490,7 +490,9 @@ struct Layer {
         float* pooled = nullptr;
         float* ivg = nullptr;
     };
-    std::vector<KvSlot> kv_slots;   // (--parallel N: N independent VRAM KV slots; slot 0 is active initially)
+    std::vector<KvSlot> kv_slots;   // (--parallel N: N VRAM KV slots; slot 0 is active initially)
+    uint16_t* u_kv = nullptr;       // (--kv-unified: single shared max_ctx Indexed KV base pointer)
+    float* u_pooled = nullptr;      // (--kv-unified: single shared max_ctx Indexed pooled base pointer)
     size_t bytes = 0;            // (the plan: its VRAM)
     // HY4_KV_GROW (Impl::grow_set): the latent cache and the VRAM experts in one allocation, the cache first - its
     // rows past the positions in use lend the room of grow_k more expert slots, just below `experts` (slots 0 ..
@@ -1031,6 +1033,8 @@ struct Model::Impl {
         int64_t ring_lo = 0;
         int64_t mtp_apos = -1;
         int mtp_atok = -1;
+        int64_t u_off = 0;       // (--kv-unified: start position in shared max_ctx Indexed KV pool, 1024-aligned)
+        int64_t u_cap = 0;       // (--kv-unified: current position capacity for this slot)
         std::vector<int> tokens;
         std::vector<SnapPoint> snaps;
         std::vector<uint8_t*> snap_host;
@@ -1038,7 +1042,13 @@ struct Model::Impl {
     };
     std::vector<ConvSlot> conv_slots;
     int cur_slot = 0;
+    const std::atomic<bool>* pp_yield = nullptr;
     int n_slots() const { return std::max(1, std::min(4, o.parallel)); }
+    bool kv_unified_on() const { return n_slots() == 2 && o.kv_unified != 0; }
+    int64_t slot_cap(int s) const {
+        if (!kv_unified_on() || s < 0 || s >= (int) conv_slots.size()) return o.max_ctx;
+        return conv_slots[(size_t) s].u_cap;
+    }
     // restore points (Options::snap_every, hy4_snap.hpp): slot i keeps the point (i + 1) * snap_every - each
     // sliding-window layer's rows of the n_swa positions before it, then the head's state a position before (the MTP
     // block's first input) - in pinned host memory (snap_host[i], snap_bytes; kept once allocated)
@@ -1964,15 +1974,25 @@ struct Model::Impl {
         return ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
                (size_t) ring * 2 * g.ix_dim * pool_b();
     }
+    // total cache bytes for layer il across all parallel slots (unified KV shares Indexed kv+pooled 1x, keeps SWA & ivg per-slot)
+    size_t layer_cache_bytes_total(int il) const {
+        const size_t ns = (size_t) n_slots();
+        if (g.swa[(size_t) il]) return (size_t) ring * kv_rb() * ns;
+        const size_t ix_n = kv_unified_on() ? 1 : ns;
+        return (ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b()) * ix_n +
+               (size_t) ring * 2 * g.ix_dim * pool_b() * ns;
+    }
     // every layer's caches at this context, in GB, in 8-bit rows or F16 (the plan's INFO line)
     double cache_gb(bool q8) const {
         const double rb = q8 ? (double) k::kv_q8_row_bytes(g.kv_lora, g.rope) : (double) g.kv_row() * 2, pb = q8 ? 2 : 4;
+        const double ns = (double) n_slots();
+        const double ix_n = kv_unified_on() ? 1.0 : ns;
         double b = 0;
         for (int il = 0; il < g.n_layer; ++il)
-            b += g.swa[(size_t) il] ? ring * rb
-                                    : (double) ix_rows_bytes((size_t) rb) + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pb +
-                                          (double) ring * 2 * g.ix_dim * pb;
-        return b * (double) n_slots() / 1e9;
+            b += g.swa[(size_t) il] ? ring * rb * ns
+                                    : ((double) ix_rows_bytes((size_t) rb) + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pb) * ix_n +
+                                          (double) ring * 2 * g.ix_dim * pb * ns;
+        return b / 1e9;
     }
     // a layer's VRAM without its routed experts (its dense matrices and caches), and an expert's (its blob)
     size_t dense_bytes(int il) const {
@@ -1981,7 +2001,7 @@ struct Model::Impl {
         for (const auto& [n, t] : pk.t)
             if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos)
                 b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
-        b += layer_cache_bytes(il) * (size_t) n_slots();
+        b += layer_cache_bytes_total(il);
         return b;
     }
     size_t expert_bytes(int il) const {
@@ -2001,7 +2021,7 @@ struct Model::Impl {
                 if (il < g.n_layer && t.type == "BF16" && n.find("_exps.") == std::string::npos) b += t.bytes;
             }
         // caches
-        b += layer_cache_bytes(il) * (size_t) n_slots();
+        b += layer_cache_bytes_total(il);
         return b;
     }
     // the buffers a GPU allocates for a forward (scratch()): the chunk's activations (Tc rows), the token path's int8
@@ -2334,7 +2354,7 @@ struct Model::Impl {
             if (to && type_id(to->type) != kBF16)
                 dhead = (double) to->n(1) * (double) iq::row_bytes(iq::kQ4_K, g.n_embd);
         }
-        const double extra_kv = n_slots() > 1 ? 0.44 * (double) (n_slots() - 1) * (double) layer_cache_bytes(g.n_layer) : 0.0;
+        const double extra_kv = n_slots() > 1 ? 0.44 * (double) (layer_cache_bytes_total(g.n_layer) - layer_cache_bytes(g.n_layer)) : 0.0;
         return mtp_block_bytes((double) layer_bytes(g.n_layer), kept, mtp_q4k_saved()) + extra_kv + dhead +
                mtp_rows_bytes(Tc, g.n_embd);
     }
@@ -3196,7 +3216,7 @@ struct Model::Impl {
                 b += ex ? (experts ? (double) t.bytes * expert_share(il, 1) * 1.02 + 4096 : 0.0)
                         : sp ? (double) t.bytes / N * 1.02 + 4096 : (double) t.bytes * (half ? 0.5 : 1.0) + 256;
             }
-            b += (double) layer_cache_bytes(il) * (double) n_slots();
+            b += (double) layer_cache_bytes_total(il);
             return b;
         };
         double need = 0;
@@ -4239,17 +4259,30 @@ struct Model::Impl {
             l.ring = 0;
             l.kv_slots.resize((size_t) ns);
             const size_t pb_bytes = (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b();
-            for (int s = 0; s < ns; ++s) {
-                auto& ks = l.kv_slots[(size_t) s];
-                if (s == 0 && ns == 1 && l.grow_buf != nullptr) {
-                    ks.kv = (uint16_t*) l.grow_buf;   // (HY4_KV_GROW: load_layer's allocation)
-                } else if (!gp.alloc(ks.kv, (size_t) o.max_ctx * kv_rb() / 2, err)) {
+            if (kv_unified_on()) {
+                if (!gp.alloc(l.u_kv, (size_t) o.max_ctx * kv_rb() / 2, err) ||
+                    !gp.alloc(l.u_pooled, pb_bytes / 4, err))
                     return false;
+                CK(cudaMemset(l.u_pooled, 0, pb_bytes));
+                for (int s = 0; s < ns; ++s) {
+                    auto& ks = l.kv_slots[(size_t) s];
+                    ks.kv = l.u_kv;
+                    ks.pooled = l.u_pooled;
+                    if (!gp.alloc(ks.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err)) return false;
                 }
-                if (!gp.alloc(ks.pooled, pb_bytes / 4, err) ||
-                    !gp.alloc(ks.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
-                    return false;
-                CK(cudaMemset(ks.pooled, 0, pb_bytes));
+            } else {
+                for (int s = 0; s < ns; ++s) {
+                    auto& ks = l.kv_slots[(size_t) s];
+                    if (s == 0 && ns == 1 && l.grow_buf != nullptr) {
+                        ks.kv = (uint16_t*) l.grow_buf;   // (HY4_KV_GROW: load_layer's allocation)
+                    } else if (!gp.alloc(ks.kv, (size_t) o.max_ctx * kv_rb() / 2, err)) {
+                        return false;
+                    }
+                    if (!gp.alloc(ks.pooled, pb_bytes / 4, err) ||
+                        !gp.alloc(ks.ivg, (size_t) ring * 2 * g.ix_dim * pool_b() / 4, err))
+                        return false;
+                    CK(cudaMemset(ks.pooled, 0, pb_bytes));
+                }
             }
             l.kv = l.kv_slots[0].kv;
             l.pooled = l.kv_slots[0].pooled;
@@ -5053,12 +5086,20 @@ struct Model::Impl {
         cur_slot = 0;
         for (int s = 0; s < n_slots(); ++s) {
             if (!hg.alloc(conv_slots[(size_t) s].hring, (size_t) ring * g.n_embd, err)) return false;
+            conv_slots[(size_t) s].u_off = (kv_unified_on() && s > 0) ? o.max_ctx : 0;
+            conv_slots[(size_t) s].u_cap = (kv_unified_on() && s > 0) ? 0 : o.max_ctx;
         }
         hring = conv_slots[0].hring;
         if (n_slots() > 1) {
-            char pbuf[192];
-            std::snprintf(pbuf, sizeof pbuf, "INFO parallel: %d independent VRAM KV slots (%.2f GB total KV)",
-                          n_slots(), cache_gb(kv_q8));
+            char pbuf[224];
+            if (kv_unified_on()) {
+                std::snprintf(pbuf, sizeof pbuf,
+                              "INFO parallel: %d slots, unified KV pool (%.2f GB total KV, shared %lld ctx)",
+                              n_slots(), cache_gb(kv_q8), (long long) o.max_ctx);
+            } else {
+                std::snprintf(pbuf, sizeof pbuf, "INFO parallel: %d independent VRAM KV slots (%.2f GB total KV)",
+                              n_slots(), cache_gb(kv_q8));
+            }
             info.push_back(pbuf);
         }
         if (!h_top && !std::getenv("HY4_ROW_TOP_HOST")) {
@@ -10408,7 +10449,7 @@ struct Model::Impl {
         cudaEvent_t ev_s0[2] = {}, ev_s1[2] = {}, ev_copied[2] = {}, ev_copied1[2] = {}, ev_out[2] = {}, ev_head[2] = {};
         std::vector<int> cT;
         std::vector<int64_t> cp0;
-        int ready = -1, ready1 = -1, copied = -1, copied1 = -1, out = -1, headq = -1;
+        int ready = -1, ready1 = -1, copied = -1, copied1 = -1, out = -1, headq = -1, limit = 0;
         long job = 0, job_done = 0, job_done2 = 0;
         bool quit = false, fail = false, b_live = false, c_live = false;
         std::string err;
@@ -10726,6 +10767,13 @@ struct Model::Impl {
         pp.cv.wait(lk, [&] { return c >= k || pp.fail || pp.quit; });
         return !pp.fail && !pp.quit;
     }
+    // Wait until c >= k, or early yield (k >= pp.limit), or failure: 1 ready, 0 yielded cleanly, -1 failed
+    int pp_wait_or_limit(const int& c, int k) {
+        std::unique_lock<std::mutex> lk(pp.mu);
+        pp.cv.wait(lk, [&] { return c >= k || k >= pp.limit || pp.fail || pp.quit; });
+        if (pp.fail || pp.quit) return -1;
+        return c >= k ? 1 : 0;
+    }
     void pp_post(int& c, int k) {
         {
             std::lock_guard<std::mutex> lk(pp.mu);
@@ -10957,7 +11005,12 @@ struct Model::Impl {
             lk.unlock();
             std::string e;
             bool ok = true;
-            for (int k = 0; ok && k < N; ++k) ok = pp_chunk1(k, e);
+            for (int k = 0; ok && k < N; ++k) {
+                const int wr = pp_wait_or_limit(pp.ready, k);
+                if (wr == 0) break;
+                if (wr < 0) { ok = false; break; }
+                ok = pp_chunk1(k, e);
+            }
             lk.lock();
             if (!ok) {
                 pp.fail = true;
@@ -10988,7 +11041,12 @@ struct Model::Impl {
             lk.unlock();
             std::string e;
             bool ok = true;
-            for (int k = 0; ok && k < N; ++k) ok = pp_chunk2(k, e);
+            for (int k = 0; ok && k < N; ++k) {
+                const int wr = pp_wait_or_limit(pp.ready1, k);
+                if (wr == 0) break;
+                if (wr < 0) { ok = false; break; }
+                ok = pp_chunk2(k, e);
+            }
             lk.lock();
             if (!ok) {
                 pp.fail = true;
@@ -11051,6 +11109,7 @@ struct Model::Impl {
             pp.cT = cT;
             pp.cp0 = cp0;
             pp.ready = pp.ready1 = pp.copied = pp.copied1 = pp.out = pp.headq = -1;
+            pp.limit = N;
             pp.fail = false;
             pp.err.clear();
             ++pp.job;
@@ -11194,7 +11253,17 @@ struct Model::Impl {
             return true;
         };
         auto run = [&]() -> bool {
+            int stop_n = N;
             for (int k = 0; k < N; ++k) {
+                if (k >= 1 && want == 0 && pp_yield && pp_yield->load(std::memory_order_relaxed)) {
+                    stop_n = k;
+                    {
+                        std::lock_guard<std::mutex> lk(pp.mu);
+                        pp.limit = stop_n;
+                    }
+                    pp.cv.notify_all();
+                    break;
+                }
                 if (!stage0(k)) return false;
                 if (k >= depth && !head_k(k - depth, 0)) return false;
                 if (k::errors()) {
@@ -11202,7 +11271,7 @@ struct Model::Impl {
                     return false;
                 }
             }
-            for (int hk = std::max(0, N - depth); hk < N; ++hk) {
+            for (int hk = std::max(0, stop_n - depth); hk < stop_n; ++hk) {
                 if (!head_k(hk, hk + 1 == N ? want : 0)) return false;
             }
             CK(cudaSetDevice(hg.dev));
@@ -11211,7 +11280,7 @@ struct Model::Impl {
                 err = "a kernel failed (above)";
                 return false;
             }
-            ok_n = N;
+            ok_n = stop_n;
             return true;
         };
         bool ok = run();
@@ -11257,6 +11326,7 @@ struct Model::Impl {
             end = cp0[(size_t) k] + cT[(size_t) k];
             st.tokens += cT[(size_t) k];
         }
+        if (ok_n < N && (size_t) end < tokens.size()) tokens.resize((size_t) end);
         // (HY4_PP: the serial path hashes a window's logits in window(), the wrapper this forward does not go
         //  through - the last chunk's `want` rows (the only chunk with want > 0, as the serial loop's last window)
         //  fed to the same HY4_LOGIT_HASH hook, the same rows in the same order, so PP0 and PP1 print the same hash
@@ -12783,8 +12853,8 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         err = "position " + std::to_string(pos0) + ": the sliding-window caches no longer hold the window before it";
         return false;
     }
-    if (pos0 + n > m->o.max_ctx) {
-        err = "the context is full (" + std::to_string(m->o.max_ctx) + " tokens)";
+    if (pos0 + n > m->slot_cap(m->cur_slot)) {
+        err = "the context is full (" + std::to_string(m->slot_cap(m->cur_slot)) + " tokens)";
         return false;
     }
     want = std::max(0, std::min(want, n));
@@ -12932,6 +13002,7 @@ std::string draft_key(const Options& o) {
                   hot ? hot : "");
     d += buf;
     if (o.parallel > 1) d += " parallel " + std::to_string(o.parallel);
+    if (o.parallel == 2 && o.kv_unified != 0) d += " unified 1";
     return q4x_memo_key(d, o.cpu_threads);
 }
 int Model::late_check(bool loaded) {
@@ -13013,6 +13084,189 @@ std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }
 int Model::parallel() const { return m->n_slots(); }
 int Model::active_slot() const { return m->cur_slot; }
+bool Model::kv_unified() const { return m->kv_unified_on(); }
+int64_t Model::slot_capacity(int slot) const { return m->slot_cap(slot); }
+void Model::set_pp_yield(const std::atomic<bool>* flag) { m->pp_yield = flag; }
+void Model::clear_slot(int slot) {
+    if (slot < 0 || slot >= m->n_slots()) return;
+    if (slot == m->cur_slot) {
+        m->mtp_settle();
+        m->end = 0;
+        m->mtp_done = 0;
+        m->ring_lo = 0;
+        m->mtp_apos = -1;
+        m->mtp_atok = -1;
+        m->tokens.clear();
+        m->imgs.clear();
+        snap_drop(m->snaps, 0);
+    } else {
+        auto& cs = m->conv_slots[(size_t) slot];
+        cs.end = 0;
+        cs.mtp_done = 0;
+        cs.ring_lo = 0;
+        cs.mtp_apos = -1;
+        cs.mtp_atok = -1;
+        cs.tokens.clear();
+        cs.imgs.clear();
+        snap_drop(cs.snaps, 0);
+    }
+}
+bool Model::ensure_slot_capacity(int slot, int64_t need, bool other_active, std::string& err) {
+    if (slot < 0 || slot >= m->n_slots()) {
+        err = "invalid KV slot " + std::to_string(slot);
+        return false;
+    }
+    const int64_t U = m->o.max_ctx;
+    if (need > U) {
+        err = "request (" + std::to_string(need) + " tokens) exceeds max_ctx (" + std::to_string(U) + ")";
+        return false;
+    }
+    if (!m->kv_unified_on()) return true;
+    constexpr int64_t A = 1024;   // multiple of ix_kpool (16)
+    const int64_t need_a = std::min(U, ((std::max<int64_t>(need, A) + A - 1) / A) * A);
+    m->conv_slots[(size_t) m->cur_slot].end = m->end;
+    auto& cs = m->conv_slots[(size_t) slot];
+    if (need <= cs.u_cap) return true;
+    const int o_s = 1 - slot;
+    auto& os = m->conv_slots[(size_t) o_s];
+    const int64_t o_used = os.end > 0 ? std::min(U, ((os.end + A - 1) / A) * A) : 0;
+
+    auto sync_all_gpus = [&]() -> bool {
+        m->mtp_settle();
+        for (auto& gp : m->G) {
+            if (!gp.s) continue;
+            cudaError_t e = cudaSetDevice(gp.dev);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(gp.s);
+            if (e != cudaSuccess) {
+                err = std::string("unified_kv sync: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
+    };
+    auto dev_memmove = [&](Gpu& gp, uint8_t* dst, const uint8_t* src, size_t bytes) -> bool {
+        if (dst == src || bytes == 0) return true;
+        if (dst + bytes <= src || src + bytes <= dst) {
+            cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, gp.s);
+            if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+            return true;
+        }
+        // Overlapping D2D copy using gp.arena (idle between forwards) as bounce buffer
+        const size_t chunk = std::max<size_t>(1, gp.arena_b);
+        if (gp.arena && chunk >= bytes) {
+            cudaError_t e = cudaMemcpyAsync(gp.arena, src, bytes, cudaMemcpyDeviceToDevice, gp.s);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(dst, gp.arena, bytes, cudaMemcpyDeviceToDevice, gp.s);
+            if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+            return true;
+        }
+        if (gp.arena) {
+            if (dst > src) {
+                for (size_t rem = bytes; rem > 0;) {
+                    const size_t n = std::min(rem, chunk);
+                    rem -= n;
+                    cudaError_t e = cudaMemcpyAsync(gp.arena, src + rem, n, cudaMemcpyDeviceToDevice, gp.s);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(dst + rem, gp.arena, n, cudaMemcpyDeviceToDevice, gp.s);
+                    if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+                }
+            } else {
+                for (size_t off = 0; off < bytes;) {
+                    const size_t n = std::min(bytes - off, chunk);
+                    cudaError_t e = cudaMemcpyAsync(gp.arena, src + off, n, cudaMemcpyDeviceToDevice, gp.s);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(dst + off, gp.arena, n, cudaMemcpyDeviceToDevice, gp.s);
+                    if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+                    off += n;
+                }
+            }
+            return true;
+        }
+        err = "unified_kv: no scratch arena for overlapping move";
+        return false;
+    };
+    auto move_slot = [&](int s_idx, int64_t new_off) -> bool {
+        auto& t = m->conv_slots[(size_t) s_idx];
+        const int64_t old_off = t.u_off;
+        if (new_off == old_off) return true;
+        const int64_t len = (s_idx == m->cur_slot ? m->end : t.end);
+        if (len > 0) {
+            if (!sync_all_gpus()) return false;
+            const size_t krb = m->kv_rb();
+            const size_t prow = (size_t) m->g.ix_dim * m->pool_b();
+            const size_t kv_bytes = (size_t) len * krb;
+            const size_t pool_rows = (size_t) ((len + m->g.ix_kpool - 1) / m->g.ix_kpool);
+            const size_t pool_bytes = pool_rows * prow;
+            auto move_layer = [&](Layer& l) -> bool {
+                if (!l.u_kv) return true;
+                Gpu& gp = m->G[(size_t) l.gpu];
+                cudaError_t e = cudaSetDevice(gp.dev);
+                if (e != cudaSuccess) { err = cudaGetErrorString(e); return false; }
+                uint8_t* kb = (uint8_t*) l.u_kv;
+                uint8_t* pb = (uint8_t*) l.u_pooled;
+                if (!dev_memmove(gp, kb + (size_t) new_off * krb, kb + (size_t) old_off * krb, kv_bytes)) return false;
+                if (!dev_memmove(gp, pb + (size_t) (new_off / m->g.ix_kpool) * prow,
+                                 pb + (size_t) (old_off / m->g.ix_kpool) * prow, pool_bytes))
+                    return false;
+                return true;
+            };
+            for (Layer& l : m->L) if (!move_layer(l)) return false;
+            for (auto& vec : m->TL) for (Layer& l : vec) if (!move_layer(l)) return false;
+            if (m->M.u_kv && !move_layer(m->M)) return false;
+            if (!sync_all_gpus()) return false;
+        }
+        t.u_off = new_off;
+        return true;
+    };
+    auto apply_ptrs = [&]() {
+        const size_t krb2 = m->kv_rb() / 2;
+        const size_t prow = (size_t) m->g.ix_dim * m->pool_b();
+        auto upd = [&](Layer& l) {
+            if (!l.u_kv) return;
+            for (int s_idx = 0; s_idx < m->n_slots(); ++s_idx) {
+                const int64_t off = m->conv_slots[(size_t) s_idx].u_off;
+                l.kv_slots[(size_t) s_idx].kv = l.u_kv + (size_t) off * krb2;
+                l.kv_slots[(size_t) s_idx].pooled = (float*) ((uint8_t*) l.u_pooled + (size_t) (off / m->g.ix_kpool) * prow);
+            }
+            l.kv = l.kv_slots[(size_t) m->cur_slot].kv;
+            l.pooled = l.kv_slots[(size_t) m->cur_slot].pooled;
+        };
+        for (Layer& l : m->L) upd(l);
+        for (auto& vec : m->TL) for (Layer& l : vec) upd(l);
+        if (m->M.u_kv) upd(m->M);
+        if (m->df.on) {
+            for (Layer& l : m->df.L)
+                if (l.ext && l.il >= 0 && l.il < (int) m->L.size()) l.kv = m->L[(size_t) l.il].kv;
+        }
+    };
+
+    if (need_a + o_used <= U) {
+        if (cs.u_off <= os.u_off) {
+            const int64_t new_o_off = U - o_used;
+            if (!move_slot(o_s, new_o_off)) return false;
+            if (!move_slot(slot, 0)) return false;
+            cs.u_cap = new_o_off;
+            os.u_cap = U - new_o_off;
+        } else {
+            if (!move_slot(o_s, 0)) return false;
+            const int64_t new_s_off = U - need_a;
+            if (!move_slot(slot, new_s_off)) return false;
+            os.u_cap = new_s_off;
+            cs.u_cap = U - new_s_off;
+        }
+        apply_ptrs();
+        return true;
+    }
+    if (other_active) {
+        err = "unified_busy";
+        return false;
+    }
+    // Other slot is idle: evict it and grant full unified pool [0, U) to `slot`
+    clear_slot(o_s);
+    os.u_off = U;
+    os.u_cap = 0;
+    if (!move_slot(slot, 0)) return false;
+    cs.u_cap = U;
+    apply_ptrs();
+    return true;
+}
 bool Model::select_slot(int slot, std::string& err) {
     if (slot < 0 || slot >= m->n_slots()) {
         err = "invalid KV slot " + std::to_string(slot);

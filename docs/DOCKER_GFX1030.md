@@ -1,13 +1,13 @@
-# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.1.84.7`)
+# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.2.8.1`)
 
 AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / RX 6800 / 6900 / PRO V620) 및 **AVX2 전용 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~110 GiB RAM, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 최고 성능으로 실행하기 위한 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
 
-- 업스트림 **`v1.1.84`** 기반으로 **Hy4-Flash (`maya-hy4`, `ds4_iq`)** RDNA2·멀티-GPU·메모리 계층 최적화만 집중 적용했으며, **GLM-5.3 엔진(`maya`), `maya.py`, `serve/server.py`는 업스트림 `v1.1.84` 원본 그대로 유지**합니다.
+- 업스트림 **`v1.2.8`** 기반으로 **Hy4-Flash (`maya-hy4`, `ds4_iq`)** RDNA2·멀티-GPU·메모리 계층 최적화만 집중 적용했으며, **GLM-5.3 엔진(`maya`), `maya.py`, `serve/server.py`는 업스트림 `v1.2.8` 원본 그대로 유지**합니다.
 - 실측 벤치마크 전체 기록(총 39회): [`rdna2_benchmark/README.md`](../rdna2_benchmark/README.md) (`Hy4-Flash-Maya-L IQ4_XS` 64K 표준 PP **`868.7 tok/s`**, 64K Needle PP **`820.8 tok/s`**, Short TG **`46.3 tok/s`**, 64K 256-tok TG **`43.1 tok/s`**)
 
 ---
 
-## 1. 핵심 아키텍처 및 `v1.1.84.7` 주요 최적화
+## 1. 핵심 아키텍처 및 `v1.2.8.1` 주요 최적화
 
 [`docker/Dockerfile.gfx1030`](../docker/Dockerfile.gfx1030)은 AMD TheRock ROCm 7 휠(`rocm[libraries,devel]==7.13.0a20260515`, `gfx103X-all`)로 Builder 스테이지에서 컴파일하고, Runner(`ubuntu:24.04`) 스테이지에는 최소 런타임 `.so` 및 `rocBLAS` Tensile 테이블(`/opt/rocm/lib`)만 포함합니다.
 
@@ -37,10 +37,10 @@ AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / 
 ```bash
 docker build \
   -f docker/Dockerfile.gfx1030 \
-  --build-arg IMAGE_VERSION=1.1.84.7 \
-  -t kimdictor/project-maya-gfx1030:v1.1.84.7 \
-  -t kimdictor/project-maya-gfx1030:1.1.84.7 \
-  -t kimdictor/project-maya-gfx1030:v1.1.84 \
+  --build-arg IMAGE_VERSION=1.2.8.1 \
+  -t kimdictor/project-maya-gfx1030:v1.2.8.1 \
+  -t kimdictor/project-maya-gfx1030:1.2.8.1 \
+  -t kimdictor/project-maya-gfx1030:v1.2.8 \
   -t kimdictor/project-maya-gfx1030:latest \
   .
 ```
@@ -49,7 +49,7 @@ docker build \
 
 ## 3. Unraid 권장 실행 구성 (`Hy4-Flash-Maya-L`, 3-GPU 80 GB + NVMe + 110 GiB RAM)
 
-`v1.1.84.7`부터 최적 기본값이 엔트리포인트에 모두 내장되어 있으므로, 복잡한 튜닝 환경변수 없이 아래 필수 항목만 지정하는 것이 가장 깔끔하고 빠릅니다.
+`v1.2.8.1`부터 최적 기본값이 엔트리포인트에 모두 내장되어 있으므로, 복잡한 튜닝 환경변수 없이 아래 필수 항목만 지정하는 것이 가장 깔끔하고 빠릅니다.
 
 ```bash
 docker run -d --name maya --restart unless-stopped \
@@ -80,7 +80,7 @@ docker run -d --name maya --restart unless-stopped \
 
 ## 4. 주요 환경변수 레퍼런스 (`entrypoint-gfx1030.sh`)
 
-| 환경변수 | 기본값 (`v1.1.84.7`) | 설명 |
+| 환경변수 | 기본값 (`v1.2.8.1`) | 설명 |
 | :--- | :---: | :--- |
 | `MAYA_GGUF_DIR` | (필수 또는 `MAYA_CONFIG`) | GGUF 모델 폴더 경로 (자동 인덱싱 후 `/data/pack/<tag>/maya-hy4` 생성) |
 | `MAYA_GPUS` | `0,1` (3-GPU 시 `0,1,2`) | 사용할 GPU 인덱스 목록 |

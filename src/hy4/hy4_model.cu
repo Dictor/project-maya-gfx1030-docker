@@ -10727,7 +10727,7 @@ struct Model::Impl {
     // route's rates known, the CPU lane's 4-bit copies settled.  (pp_check: the decision alone - -1 pipelined, -2 not
     //  (quietly), else the note's bit and *why; pp_go: the forward's, the note once)
     int pp_check(int n, const char** why) const {
-        if (!pp.on || n <= Tc || !imgs.empty() || spill()) return -2;
+        if (!pp.on || n <= Tc || spill()) return -2;
         std::vector<int> cT;
         pp_chunks(n, Tc, cT);
         for (int T : cT)
@@ -10801,6 +10801,7 @@ struct Model::Impl {
             const uint8_t* row = tok_embd + (size_t) id * tok_ld;
             tok_row(tok_type, row, E, hx_dst + (size_t) t * E);
         }
+        if (!imgs.empty()) image_rows(p0, T, hx_dst);   // (a picture's image tokens: its rows, as win_begin)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
         const int ws = pp.eg_slots >= 3 ? slot : 0;
@@ -11120,7 +11121,7 @@ struct Model::Impl {
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& hg = G[(size_t) head_gpu];
         const char* ap_env = std::getenv("HY4_PP_ASYNC_PREP");
-        const bool async_prep = (imgs.empty() && !(ap_env && *ap_env == '0'));
+        const bool async_prep = !(ap_env && *ap_env == '0');
         if (async_prep) {
             if (!fetch_sync_slots(err)) {
                 pp_live.store(false);

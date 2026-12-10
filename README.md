@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.2</code> (also tagged <code>:1.2.8.2</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.3</code> (also tagged <code>:1.2.8.3</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,10 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.2`)
+## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.3`)
+
+- **3-Stage `HY4_PP` + Async Prep for Vision/Image Prompts (`v1.2.8.3`)**:
+  - Injects `image_rows()` into `pp_prep_chunk()` and lifts the `!imgs.empty()` gate in `pp_check()`, keeping full 3-Stage pipelined prefill (~2x faster) even on multi-image or long-context vision turns.
 
 - **Unified Contiguous KV Arena & Yielding `HY4_PP` (`--parallel 2` + `--kv-unified`, `v1.2.8.2`)**:
   - Shares a single `max_ctx` Indexed KV pool dynamically across 2 parallel slots (`200K + 56K`, `128K + 128K`, etc.) with 0 kernel changes and overlap-safe D2D shifts, reclaiming ~2.55 GB VRAM at 256K for higher routed-expert residency (`71% → ~74%`).

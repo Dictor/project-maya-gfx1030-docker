@@ -1187,8 +1187,41 @@ struct Slots {
     }
 };
 
+struct TokenBan {
+    int scope = 0;                 // 0: off, 1: answer (!in_think), 2: all
+    std::vector<int> ids;
+    bool active(bool in_think) const {
+        return !ids.empty() && (scope == 2 || (scope == 1 && !in_think));
+    }
+    void apply(float* row, int V) const {
+        if (!row) return;
+        for (int id : ids)
+            if (id >= 0 && id < V) row[id] = -1e30f;
+    }
+    bool load(const std::string& path, int vocab, std::string& err) {
+        ids.clear();
+        if (path.empty()) return true;
+        std::ifstream f(path);
+        if (!f) {
+            err = "cannot open --ban-tokens file: " + path;
+            return false;
+        }
+        int id = 0;
+        while (f >> id) {
+            if (id >= 0 && id < vocab) ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return true;
+    }
+};
+
 int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
-          const std::string& pack) {
+          const std::string& pack, const TokenBan& ban) {
+    if (ban.scope > 0 && !ban.ids.empty()) {
+        std::printf("NOTE token ban: %zu tokens masked (scope=%s)\n", ban.ids.size(),
+                    ban.scope == 2 ? "all" : "answer");
+    }
     for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
     const auto& st0 = m.stats();
     std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
@@ -1560,7 +1593,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             s.t1 = now() * 1e3;
             ++counter;
             s.rng.seed(s.r.seed != 0 ? s.r.seed : 0x9E3779B97F4A7C15ull * counter);
-            s.tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), s.r, s.state, m.row_top(0)), s.rng);
+            const bool ban_now = ban.active(s.in_think);
+            if (ban_now) ban.apply(lg.data(), m.vocab());
+            s.tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), s.r, s.state, ban_now ? -1 : m.row_top(0)), s.rng);
             s.ex0 = (long long) m.stats().experts;
             s.cpu0 = (long long) m.stats().cpu_experts;
             s.eg0 = m.stats().engram_ms;
@@ -1637,22 +1672,27 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             if (k == 0) {
                 s.extra.seen(0, 0, n_draft);
-                if (!m.forward(&s.tok, 1, pos, 1, s.greedy_fast ? nullptr : lg.data(), err)) {
+                const bool ban_now = ban.active(s.in_think);
+                const bool gfast = s.greedy_fast && !ban_now;
+                if (!m.forward(&s.tok, 1, pos, 1, gfast ? nullptr : lg.data(), err)) {
                     finish_slot(s, err);
                     return;
                 }
                 s.state.push_back(s.tok);
+                if (ban_now) ban.apply(lg.data(), m.vocab());
+                const int top0 = ban_now ? -1 : m.row_top(0);
                 if (plain_sampling(s.r)) {
-                    wts.of(lg.data(), m.vocab(), s.r.temperature, m.row_top(0));
+                    wts.of(lg.data(), m.vocab(), s.r.temperature, top0);
                     s.tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(s.rng));
                 } else {
-                    s.tok = mm3::sample::draw(row_dist(s.greedy_fast ? nullptr : lg.data(), m.vocab(), s.r, s.state, m.row_top(0)), s.rng);
+                    s.tok = mm3::sample::draw(row_dist(gfast ? nullptr : lg.data(), m.vocab(), s.r, s.state, top0), s.rng);
                 }
                 return;
             }
             std::vector<int> win(1, s.tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, s.greedy_fast ? nullptr : lgw.data(), err)) {
+            const bool need_lgw = !s.greedy_fast || (ban.scope > 0 && !ban.ids.empty());
+            if (!m.forward(win.data(), k + 1, pos, k + 1, need_lgw ? lgw.data() : nullptr, err)) {
                 finish_slot(s, err);
                 return;
             }
@@ -1663,7 +1703,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             int next = -1;
             const bool plain = plain_sampling(s.r);
             for (int i = 0; i <= k && more && plain; ++i) {
-                wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), s.r.temperature, m.row_top(i));
+                float* row_i = lgw.data() + (size_t) i * m.vocab();
+                const bool ban_i = ban.active(s.in_think);
+                if (ban_i) ban.apply(row_i, m.vocab());
+                wts.of(row_i, m.vocab(), s.r.temperature, ban_i ? -1 : m.row_top(i));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 if (i == k) {
                     next = wts.draw(u01(s.rng));
@@ -1685,8 +1728,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 s.state.push_back(x);
             }
             for (int i = 0; i <= k && more && !plain; ++i) {
-                const auto d = row_dist(s.greedy_fast ? nullptr : (lgw.data() + (size_t) i * m.vocab()), m.vocab(),
-                                        s.r, s.state, m.row_top(i));
+                float* row_i = lgw.data() + (size_t) i * m.vocab();
+                const bool ban_i = ban.active(s.in_think);
+                if (ban_i) ban.apply(row_i, m.vocab());
+                const bool gfast_i = s.greedy_fast && !ban_i;
+                const auto d = row_dist(gfast_i ? nullptr : row_i, m.vocab(),
+                                        s.r, s.state, ban_i ? -1 : m.row_top(i));
                 if (i == k) {
                     next = mm3::sample::draw(d, s.rng);
                     break;
@@ -1935,7 +1982,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         long long produced = 0;
         const char* finish = "length";
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
-        int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+        const bool ban_first = ban.active(in_think);
+        if (ban_first) ban.apply(lg.data(), m.vocab());
+        int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, ban_first ? -1 : m.row_top(0)), rng);
         long long d_off = 0, d_acc = 0;
         // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
         // experts run, those of them on the CPU lane, the host's n-gram gathers
@@ -2006,22 +2055,27 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             if (k == 0) {
                 extra.seen(0, 0, n_draft);
-                if (!m.forward(&tok, 1, pos, 1, greedy_fast ? nullptr : lg.data(), err)) {
+                const bool ban_now = ban.active(in_think);
+                const bool gfast = greedy_fast && !ban_now;
+                if (!m.forward(&tok, 1, pos, 1, gfast ? nullptr : lg.data(), err)) {
                     fail = err;
                     break;
                 }
                 state.push_back(tok);
+                if (ban_now) ban.apply(lg.data(), m.vocab());
+                const int top0 = ban_now ? -1 : m.row_top(0);
                 if (plain_sampling(r)) {
-                    wts.of(lg.data(), m.vocab(), r.temperature, m.row_top(0));
+                    wts.of(lg.data(), m.vocab(), r.temperature, top0);
                     tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
                 } else {
-                    tok = mm3::sample::draw(row_dist(greedy_fast ? nullptr : lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+                    tok = mm3::sample::draw(row_dist(gfast ? nullptr : lg.data(), m.vocab(), r, state, top0), rng);
                 }
                 continue;
             }
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, greedy_fast ? nullptr : lgw.data(), err)) {
+            const bool need_lgw = !greedy_fast || (ban.scope > 0 && !ban.ids.empty());
+            if (!m.forward(win.data(), k + 1, pos, k + 1, need_lgw ? lgw.data() : nullptr, err)) {
                 fail = err;
                 break;
             }
@@ -2032,7 +2086,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             int next = -1;
             const bool plain = plain_sampling(r);
             for (int i = 0; i <= k && more && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
-                wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r.temperature, m.row_top(i));
+                float* row_i = lgw.data() + (size_t) i * m.vocab();
+                const bool ban_i = ban.active(in_think);
+                if (ban_i) ban.apply(row_i, m.vocab());
+                wts.of(row_i, m.vocab(), r.temperature, ban_i ? -1 : m.row_top(i));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 if (i == k) {
                     next = wts.draw(u01(rng));
@@ -2054,7 +2111,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 state.push_back(x);
             }
             for (int i = 0; i <= k && more && !plain; ++i) {
-                const auto d = row_dist(greedy_fast ? nullptr : (lgw.data() + (size_t) i * m.vocab()), m.vocab(), r, state, m.row_top(i));
+                float* row_i = lgw.data() + (size_t) i * m.vocab();
+                const bool ban_i = ban.active(in_think);
+                if (ban_i) ban.apply(row_i, m.vocab());
+                const bool gfast_i = greedy_fast && !ban_i;
+                const auto d = row_dist(gfast_i ? nullptr : row_i, m.vocab(), r, state, ban_i ? -1 : m.row_top(i));
                 if (i == k) {   // every draft kept: the model's token after them
                     next = mm3::sample::draw(d, rng);
                     break;
@@ -2717,7 +2778,8 @@ int main(int argc, char** argv) {
     float floor = -1.0f;   // (the loaded drafter's own: 0.55 with the MTP block, 0.8 with the DFly2 drafter)
     int n_more = 1, need = 1;   // (--draft-more / --draft-streak: the MTP block's drafts)
     float sure = 0.8f;
-    std::string images, enc_rgb, enc_size, enc_out, kld_save;
+    std::string images, enc_rgb, enc_size, enc_out, kld_save, ban_tokens_file;
+    int ban_scope = 1;   // 0: off, 1: answer (!in_think), 2: all
     int kv_stream = -1;  // --kv-streaming on: the indexed layers' rows beyond --kv-resident positions in host memory
                          // (auto, the default: where the context or more experts need it - see Options::kv_streaming)
     long long kv_res_arg = 0;
@@ -2755,6 +2817,13 @@ int main(int argc, char** argv) {
             if (v == "on" || v == "1" || v == "true") o.kv_unified = 1;
             else if (v == "off" || v == "0" || v == "false") o.kv_unified = 0;
             else o.kv_unified = -1;
+        }
+        else if (a == "--ban-tokens") ban_tokens_file = next();
+        else if (a == "--ban-scope") {
+            const std::string v = next();
+            if (v == "all" || v == "2") ban_scope = 2;
+            else if (v == "off" || v == "0" || v == "none") ban_scope = 0;
+            else ban_scope = 1;
         }
         else if (a == "--profile") o.profile = next();
         else if (a == "--tp") {
@@ -2903,7 +2972,15 @@ int main(int argc, char** argv) {
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
-    if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack);
+    TokenBan ban;
+    if (!ban_tokens_file.empty() && ban_scope > 0) {
+        ban.scope = ban_scope;
+        if (!ban.load(ban_tokens_file, m.vocab(), err)) {
+            std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
+            return 2;
+        }
+    }
+    if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, ban);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);
     std::vector<int> ids = parse_ids(ids_arg);

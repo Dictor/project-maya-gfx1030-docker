@@ -511,6 +511,60 @@ if family == "hy4":
     if os.environ.get("HY4_PROFILE_OUT") == "1" and os.access(pack_dir, os.W_OK):
         args += ["--profile-out", str(learned_profile)]
 
+    ban_cjk_cfg = (os.environ.get("MAYA_HY4_BAN_CJK") or "").strip().lower()
+    if ban_cjk_cfg in ("answer", "1", "on", "true", "yes", "all"):
+        ban_scope = "all" if ban_cjk_cfg == "all" else "answer"
+        vocab_path = pack_dir / "tokenizer" / "vocab.json"
+        if vocab_path.is_file():
+            cache_root = pathlib.Path(os.environ.get("MAYA_CACHE_DIR") or str(data_dir / "cache"))
+            cache_root.mkdir(parents=True, exist_ok=True)
+            ban_file = cache_root / f"hy4-ban-cjk-{tag}.txt"
+            need_gen = (not ban_file.is_file()) or (ban_file.stat().st_mtime < vocab_path.stat().st_mtime)
+            if need_gen:
+                bs = (
+                    list(range(ord("!"), ord("~") + 1))
+                    + list(range(ord("¡"), ord("¬") + 1))
+                    + list(range(ord("®"), ord("ÿ") + 1))
+                )
+                cs = list(bs)
+                n_ext = 0
+                for b in range(256):
+                    if b not in bs:
+                        bs.append(b)
+                        cs.append(256 + n_ext)
+                        n_ext += 1
+                u2b = {chr(c): b for b, c in zip(bs, cs)}
+
+                def _has_cjk(s: str) -> bool:
+                    for ch in s:
+                        o = ord(ch)
+                        if (0x3400 <= o <= 0x4DBF) or (0x4E00 <= o <= 0x9FFF) or (0xF900 <= o <= 0xFAFF) or (0x20000 <= o <= 0x2CEAF):
+                            return True
+                    return False
+
+                vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+                banned = []
+                for tok_s, tok_id in vocab.items():
+                    if not isinstance(tok_id, int):
+                        continue
+                    if tok_s.startswith("<") and tok_s.endswith(">"):
+                        continue
+                    hit = _has_cjk(tok_s)
+                    if not hit and all(ch in u2b for ch in tok_s):
+                        dec = bytes(u2b[ch] for ch in tok_s).decode("utf-8", errors="ignore")
+                        hit = _has_cjk(dec)
+                    if hit:
+                        banned.append(tok_id)
+                banned.sort()
+                ban_file.write_text(" ".join(str(i) for i in banned) + "\n", encoding="utf-8")
+                sys.stderr.write(f"[maya-gfx1030] Hy4 CJK ban: generated {len(banned)} token IDs -> {ban_file} (scope={ban_scope})\n")
+            else:
+                cnt = len(ban_file.read_text(encoding="utf-8").split())
+                sys.stderr.write(f"[maya-gfx1030] Hy4 CJK ban: cached {cnt} token IDs from {ban_file} (scope={ban_scope})\n")
+            args += ["--ban-tokens", str(ban_file), "--ban-scope", ban_scope]
+    elif ban_cjk_cfg not in ("", "0", "off", "false", "no", "none"):
+        sys.exit(f"[maya-gfx1030] ERROR: MAYA_HY4_BAN_CJK='{ban_cjk_cfg}' must be off, answer, or all.")
+
     sampling, effort = Q.MODEL_DEFAULTS["hy4"]
     cfg = {
         "exe": "/opt/maya/build-hip/maya-hy4",

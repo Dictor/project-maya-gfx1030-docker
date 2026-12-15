@@ -286,6 +286,9 @@ struct Options {
     int ablate_layer = 0;
     float ablate_scale = 0.0f;
     bool ablate_default = true;
+    // --ban-tokens / --ban-scope (MAYA_GLM_BAN_CJK): mask token IDs to -1e30 on the GPU logit_bias table
+    std::string ban_tokens;
+    int ban_scope = 1;                // 0: off, 1: answer (!in_think), 2: all
     bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread
     /// Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after
     /// the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead.
@@ -1143,6 +1146,32 @@ static int glm_pack_generate(const Options& o) {
         std::fprintf(stderr, "%s (default %s)\n", model.ablate_what().c_str(), o.ablate_default ? "on" : "off");
     }
     const int64_t n_vocab = model.geometry().n_vocab;
+    std::vector<int32_t> ban_ids;
+    if (!o.ban_tokens.empty() && o.ban_scope > 0) {
+        std::ifstream bf(o.ban_tokens);
+        if (!bf) {
+            std::fprintf(stderr, "maya generate: cannot open --ban-tokens file: %s\n", o.ban_tokens.c_str());
+            return 2;
+        }
+        int32_t id = 0;
+        while (bf >> id) {
+            if (id >= 0 && id < n_vocab) ban_ids.push_back(id);
+        }
+        std::sort(ban_ids.begin(), ban_ids.end());
+        ban_ids.erase(std::unique(ban_ids.begin(), ban_ids.end()), ban_ids.end());
+        if (o.serve && !ban_ids.empty()) {
+            std::printf("NOTE token ban: %zu tokens masked (scope=%s)\n", ban_ids.size(),
+                        o.ban_scope == 2 ? "all" : "answer");
+        }
+    }
+    const auto merge_ban_bias = [&](const std::vector<std::pair<int32_t, float>>& base) {
+        std::vector<std::pair<int32_t, float>> out;
+        out.reserve(base.size() + ban_ids.size());
+        for (int32_t id : ban_ids) out.emplace_back(id, -1e30f);
+        for (const auto& kv : base) out.push_back(kv);
+        return out;
+    };
+    const float* single_ban_ptr = nullptr;
     // the driver samples on the device (sample_token), so the fast path never downloads the logits
     model.set_host_logits(false);
     if (model.fast()) {
@@ -2322,6 +2351,16 @@ static int glm_pack_generate(const Options& o) {
         model.force_next(-1);
         model.set_follow(follow_ids);   // MAYA_GLM_SPEC_FOLLOW: this request's tokens (empty: its own picks)
         if (!follow_ids.empty()) max_new = std::min<int64_t>(max_new, (int64_t) follow_ids.size());
+        const auto enable_single_ban = [&]() {
+            if (ban_ids.empty() || o.ban_scope != 1) return;
+            if (single_ban_ptr != nullptr) {
+                sp.logit_bias = single_ban_ptr;
+            } else {
+                std::string be;
+                const float* p = model.logit_bias_table(0, merge_ban_bias(req_bias), be);
+                if (be.empty()) sp.logit_bias = p;
+            }
+        };
         bool in_think = req_think_budget > 0 && req_think_end >= 0;
         std::vector<int32_t> prompt;
         prompt.reserve(ids.size());
@@ -2387,6 +2426,7 @@ static int glm_pack_generate(const Options& o) {
                 if (const int per = looping(loop_w_think)) {
                     model.force_next(req_think_end);   // as the budget does: the next token closes the reasoning
                     in_think = false;
+                    enable_single_ban();
                     char m[200];
                     std::snprintf(m, sizeof m, "thinking was repeating a %d-token pattern (%d tokens in): closed, "
                                   "answering", per, (int) produced);
@@ -2426,6 +2466,7 @@ static int glm_pack_generate(const Options& o) {
             if (in_think && (tok == req_think_end || produced >= req_think_budget || wrap_req.load())) {
                 if (tok != req_think_end) model.force_next(req_think_end);   // the budget: the next token closes it
                 in_think = false;
+                enable_single_ban();
                 gen_hist.clear();
             }
             // live expert-tier counters for the server's Monitor (serve/server.py parses STAT lines), every 8 tokens
@@ -2673,6 +2714,8 @@ static int glm_pack_generate(const Options& o) {
         bool in_think = false;
         int64_t think_budget = 0;
         int32_t think_end = -1;
+        const float* ban_ptr = nullptr;
+        std::vector<std::pair<int32_t, float>> orig_bias;
         std::vector<int> hist;   // the loop guard's window
         bool in_arg = false;
         int guard = 0;
@@ -2774,6 +2817,14 @@ static int glm_pack_generate(const Options& o) {
             if (const int per = looping(loop_w_think)) {
                 g.force = g.think_end;
                 g.in_think = false;
+                if (!ban_ids.empty() && o.ban_scope == 1) {
+                    if (g.ban_ptr != nullptr) g.sp.logit_bias = g.ban_ptr;
+                    else {
+                        std::string be;
+                        const float* p = model.logit_bias_table(g.ctx, merge_ban_bias(g.orig_bias), be);
+                        if (be.empty()) g.sp.logit_bias = p;
+                    }
+                }
                 char m[200];
                 std::snprintf(m, sizeof m, "thinking was repeating a %d-token pattern (%d tokens in): closed, "
                               "answering", per, (int) g.produced);
@@ -2808,6 +2859,14 @@ static int glm_pack_generate(const Options& o) {
         if (g.in_think && (tok == g.think_end || g.produced >= g.think_budget || wrap_req.load())) {
             if (tok != g.think_end) g.force = g.think_end;
             g.in_think = false;
+            if (!ban_ids.empty() && o.ban_scope == 1) {
+                if (g.ban_ptr != nullptr) g.sp.logit_bias = g.ban_ptr;
+                else {
+                    std::string be;
+                    const float* p = model.logit_bias_table(g.ctx, merge_ban_bias(g.orig_bias), be);
+                    if (be.empty()) g.sp.logit_bias = p;
+                }
+            }
             g.hist.clear();
         }
         if (multi_n % 8 == 0) {   // the Monitor's live counters, over everything decoded since the engine was idle
@@ -3209,7 +3268,18 @@ static int glm_pack_generate(const Options& o) {
         g->max_new = std::min<int64_t>(max_new, model.seq_max_ctx(best) - (int64_t) g->prompt.size() - 8);
         {   // its logit_bias: the table of the context it runs in (no earlier request's sample reads it any more)
             std::string be;
-            g->sp.logit_bias = model.logit_bias_table(best, req_bias, be);
+            g->ban_ptr = nullptr;
+            g->orig_bias = req_bias;
+            if (ban_ids.empty()) {
+                g->sp.logit_bias = model.logit_bias_table(best, req_bias, be);
+            } else if (o.ban_scope == 2 || !g->in_think) {
+                g->sp.logit_bias = model.logit_bias_table(best, merge_ban_bias(req_bias), be);
+            } else if (req_bias.empty()) {
+                g->ban_ptr = model.logit_bias_table(best, merge_ban_bias({}), be);
+                g->sp.logit_bias = nullptr;   // active once </think> closes
+            } else {
+                g->sp.logit_bias = model.logit_bias_table(best, req_bias, be);
+            }
             if (!be.empty()) {
                 std::printf("ERR %d %s\n", rid, be.c_str());
                 return;
@@ -4661,7 +4731,18 @@ static int glm_pack_generate(const Options& o) {
             }
             {
                 std::string be;
-                rq.logit_bias = model.logit_bias_table(0, req_bias, be);
+                single_ban_ptr = nullptr;
+                const bool will_think = req_think_budget > 0 && req_think_end >= 0;
+                if (ban_ids.empty()) {
+                    rq.logit_bias = model.logit_bias_table(0, req_bias, be);
+                } else if (o.ban_scope == 2 || !will_think) {
+                    rq.logit_bias = model.logit_bias_table(0, merge_ban_bias(req_bias), be);
+                } else if (req_bias.empty()) {
+                    single_ban_ptr = model.logit_bias_table(0, merge_ban_bias({}), be);
+                    rq.logit_bias = nullptr;   // active once </think> closes
+                } else {
+                    rq.logit_bias = model.logit_bias_table(0, req_bias, be);
+                }
                 if (!be.empty()) {
                     std::printf("ERR %s\n", be.c_str());
                     std::fflush(stdout);
@@ -4795,6 +4876,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.ablate_default = v == "on" || v == "1";
+        }
+        else if (a == "--ban-tokens") o.ban_tokens = next("--ban-tokens");
+        else if (a == "--ban-scope") {
+            const std::string v = next("--ban-scope");
+            if (v == "all" || v == "2") o.ban_scope = 2;
+            else if (v == "off" || v == "0" || v == "none") o.ban_scope = 0;
+            else o.ban_scope = 1;
         }
         else if (a == "--parallel") {   // the sequence states (MAYA_GLM_SEQS): n conversations at once
             const int n = std::atoi(next("--parallel"));

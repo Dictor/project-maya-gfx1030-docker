@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.5</code> (also tagged <code>:1.2.8.5</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.6</code> (also tagged <code>:1.2.8.6</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,10 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.5`)
+## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.6`)
+
+- **Zero-Spill RDNA2 (`gfx1030`) KDA Recurrence Kernels for GLM-5.3 (`v1.2.8.6`)**:
+  - Eliminates the `float reg[64]` register spill (`private_seg_size = 52B → 0B`) in `kda_rec_block` and `kda_rec_win_kernel` under `MAYA_USE_HIP` via a bit-identical 2-pass L2/Infinity-Cache read, fixing ROCm KFD `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` / `PERMISSION_FAULTS: 0x5` write faults on 2-GPU RDNA2.
 
 - **CJK Ideograph Token Ban for Hy4 & GLM-5.3 (`MAYA_HY4_BAN_CJK` / `MAYA_GLM_BAN_CJK=answer|all`, `--ban-tokens` / `--ban-scope`, `v1.2.8.4`–`v1.2.8.5`)**:
   - Automatically scans the GPT-2 byte-level BPE `vocab.json` / `tokenizer.json` for CJK Unified Ideograph tokens (cached under `/data/cache`), masking them to `-inf` on-device (GLM GPU `logit_bias_table`) or host logits (Hy4) with zero speed loss (`answer` preserves full `<think>` reasoning while keeping final answers 100% CJK-free).

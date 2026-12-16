@@ -3013,6 +3013,34 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
     }
     __syncthreads();
     float* Sh = state + (size_t) h * HD * HD;
+#if defined(MAYA_USE_HIP)
+    // RDNA2 (gfx1030): avoid 64-float register array spilling 52B/thread to ROCm scratch memory
+    // (re-reading Sh from L2/Infinity Cache keeps private_seg_size == 0 with bit-identical math).
+    float A = 0.0f;
+#pragma unroll 8
+    for (int ii = 0; ii < 64; ++ii) {
+        const int i = half * 64 + ii;
+        const float s = Sh[i * HD + j] * sdec[i];
+        A += s * sk[i];
+    }
+    sacc[half][j] = A;
+    __syncthreads();
+    if (half == 0) {
+        const float b = 1.0f / (1.0f + expf(-beta_raw[h]));
+        sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
+    }
+    __syncthreads();
+    const float dl = sdel[j];
+    float O = 0.0f;
+#pragma unroll 8
+    for (int ii = 0; ii < 64; ++ii) {
+        const int i = half * 64 + ii;
+        const float s = Sh[i * HD + j] * sdec[i];
+        const float s2 = s + sk[i] * dl;
+        Sh[i * HD + j] = s2;
+        O += s2 * sq[i];
+    }
+#else
     float reg[64];
     float A = 0.0f;
 #pragma unroll
@@ -3038,6 +3066,7 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
         Sh[i * HD + j] = s2;
         O += s2 * sq[i];
     }
+#endif
     if (out == nullptr) return;   // (uniform: the whole block)
     sacc[half][j] = O;
     __syncthreads();
@@ -3154,9 +3183,11 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
     __shared__ float sacc[2][HD];
     __shared__ float sred[32];
     float* Sh = state + (size_t) h * HD * HD;
+#if !defined(MAYA_USE_HIP)
     float reg[64];
 #pragma unroll
     for (int ii = 0; ii < 64; ++ii) reg[ii] = Sh[(half * 64 + ii) * HD + j];
+#endif
     const float nw = half == 0 ? norm_w[j] : 0.0f;
 
     for (int tok = 0; tok < n_tok; ++tok) {
@@ -3169,6 +3200,14 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
         const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
         __syncthreads();
         float A = 0.0f;
+#if defined(MAYA_USE_HIP)
+#pragma unroll 8
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s = Sh[i * HD + j] * sdec[i];
+            A += s * sk[i];
+        }
+#else
 #pragma unroll
         for (int ii = 0; ii < 64; ++ii) {
             const int i = half * 64 + ii;
@@ -3176,12 +3215,23 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
             reg[ii] = s;
             A += s * sk[i];
         }
+#endif
         sacc[half][j] = A;
         __syncthreads();
         if (half == 0) sdel[j] = b * (v[off + j] - (sacc[0][j] + sacc[1][j]));
         __syncthreads();
         const float dl = sdel[j];
         float O = 0.0f;
+#if defined(MAYA_USE_HIP)
+#pragma unroll 8
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s = Sh[i * HD + j] * sdec[i];
+            const float s2 = s + sk[i] * dl;
+            Sh[i * HD + j] = s2;
+            O += s2 * sq[i];
+        }
+#else
 #pragma unroll
         for (int ii = 0; ii < 64; ++ii) {
             const int i = half * 64 + ii;
@@ -3189,6 +3239,7 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
             reg[ii] = s2;
             O += s2 * sq[i];
         }
+#endif
         __syncthreads();
         sacc[half][j] = O;
         __syncthreads();
@@ -3203,8 +3254,10 @@ __global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restric
         }
         if (tok + 1 < n_tok) __syncthreads();
     }
+#if !defined(MAYA_USE_HIP)
 #pragma unroll
     for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
+#endif
 }
 
 

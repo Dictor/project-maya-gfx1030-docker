@@ -1,4 +1,4 @@
-# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.2.8.5`)
+# Project Maya — AMD RDNA2 (`gfx1030`) Unraid Docker 가이드 (`v1.2.8.6`)
 
 AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / RX 6800 / 6900 / PRO V620) 및 **AVX2 전용 호스트 CPU**(예: Intel Xeon E5-2666 v3 Haswell, ~110 GiB RAM, NVMe SSD)에서 **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)**를 최고 성능으로 실행하기 위한 2-Stage Docker 빌드 및 Unraid 운영 가이드입니다.
 
@@ -7,7 +7,7 @@ AMD RDNA2 (`gfx1030`: **RX 6950 XT 16 GB + Dual Radeon PRO W6800 32 GB × 2** / 
 
 ---
 
-## 1. 핵심 아키텍처 및 `v1.2.8.5` 주요 최적화
+## 1. 핵심 아키텍처 및 `v1.2.8.6` 주요 최적화
 
 [`docker/Dockerfile.gfx1030`](../docker/Dockerfile.gfx1030)은 AMD TheRock ROCm 7 휠(`rocm[libraries,devel]==7.13.0a20260515`, `gfx103X-all`)로 Builder 스테이지에서 컴파일하고, Runner(`ubuntu:24.04`) 스테이지에는 최소 런타임 `.so` 및 `rocBLAS` Tensile 테이블(`/opt/rocm/lib`)만 포함합니다.
 

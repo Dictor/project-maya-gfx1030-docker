@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.7</code> (also tagged <code>:1.2.8.7</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.8</code> (also tagged <code>:1.2.8.8</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,11 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.7`)
+## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.8`)
+
+- **RDNA2 (`gfx1030`) `Type_HH_HPA` Prefill GEMM + Auto Sub-Batch + Fast IQ2 Dequant (`v1.2.8.8`)**:
+  - Replaces rocBLAS's un-tuned ~1.8 TFLOPS `Type_HS_HPA_fallback` (`FP16×FP16→FP32`) with the 972 KB tuned ~30 TFLOPS `Type_HH_HPA` (`FP16×FP16→FP16`, F32 accumulate) + zero-VRAM in-place backwards `widen_rows_f16_kernel` across all GLM-5.3 dense, KDA/DSA mixer, shared-expert, MLA batched, and `PREFILL_BLAS` GEMMs (`MAYA_GLM_PREFILL_HH=1`).
+  - Unlocks CUDA-equivalent auto sub-batching (`mixer_sub` / `shexp_sub`) on HIP and enables vectorized `iq2_xxs_f16_kernel` / `iq2_s_f16_kernel` (`MAYA_PREFILL_FAST_DEQUANT=1`) on HIP.
 
 - **Full RDNA2 (`gfx1030`) Kernel Acceleration for GLM-5.3 (`v1.2.8.7`)**:
   - **Tuned MoE Experts (`IQ2_XXS` / `IQ3_XXS` / opt-in `IQ2_S`)**: Enables `gfx1030` in `rdna3_expert_device()` (LDS grid LUT + packed `direct_signs` + 2-row down projections across both single-token and `SPEC_WIN` multi-token paths) and replaces emulated `__vcmpne4`/`__vsub4` with `hip_fast_signs` in `dwm`/`dec_sub`.

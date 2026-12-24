@@ -88,8 +88,11 @@ case "${HY4_PROF:-}" in
   ""|0) unset HY4_PROF ;;
 esac
 
-# Headless Unraid GLM-5.3 reserve default (upstream v1.1.84 GLM code untouched)
+# Headless Unraid GLM-5.3 RDNA2 (gfx1030) defaults (all overridable via -e)
 export MAYA_GLM_RESERVE_MB="${MAYA_GLM_RESERVE_MB:-700}"
+export MAYA_GLM_MV_RDNA="${MAYA_GLM_MV_RDNA:-1}"
+export MAYA_GLM_PREFILL_FDOT2="${MAYA_GLM_PREFILL_FDOT2:-1}"
+export MAYA_GLM_P2P="${MAYA_GLM_P2P:-1}"
 
 PYBIN="/opt/maya/.venv/bin/python"
 SERVER="/opt/maya/serve/server.py"
@@ -820,7 +823,8 @@ if grep -q 'maya-hy4' "$CFG"; then
     echo "[maya-gfx1030] Persistent cache: dir=$CACHE_DIR draft=${HY4_DRAFT_FILE:-default} hot=${HY4_HOT_FILE:-default}"
   fi
 else
-  echo "[maya-gfx1030] Starting Project Maya (GLM-5.3, upstream v1.1.84, gfx1030) with config: $CFG"
+  echo "[maya-gfx1030] Starting Project Maya (GLM-5.3, v1.2.8, gfx1030) with config: $CFG"
+  echo "[maya-gfx1030] GLM RDNA2 Defaults: MAYA_GLM_RESERVE_MB=$MAYA_GLM_RESERVE_MB MAYA_GLM_MV_RDNA=$MAYA_GLM_MV_RDNA MAYA_GLM_PREFILL_FDOT2=$MAYA_GLM_PREFILL_FDOT2 MAYA_GLM_P2P=$MAYA_GLM_P2P MAYA_HIP_EXPERTS_LEGACY=${MAYA_HIP_EXPERTS_LEGACY:-0}"
 fi
 
 set -- --engine maya --config "$CFG" --host "$HOST" --port "$PORT"

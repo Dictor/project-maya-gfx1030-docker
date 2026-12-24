@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.6</code> (also tagged <code>:1.2.8.6</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.7</code> (also tagged <code>:1.2.8.7</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,13 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.6`)
+## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.7`)
+
+- **Full RDNA2 (`gfx1030`) Kernel Acceleration for GLM-5.3 (`v1.2.8.7`)**:
+  - **Tuned MoE Experts (`IQ2_XXS` / `IQ3_XXS` / opt-in `IQ2_S`)**: Enables `gfx1030` in `rdna3_expert_device()` (LDS grid LUT + packed `direct_signs` + 2-row down projections across both single-token and `SPEC_WIN` multi-token paths) and replaces emulated `__vcmpne4`/`__vsub4` with `hip_fast_signs` in `dwm`/`dec_sub`.
+  - **Native Wave32 Lane-Butterfly + Fast `q6_m32` + `mv_rdna_kernel`**: Enables `v_permlanex16_b32` + `DPP row_xmask` reductions on `__GFX10__` in both `glm_fast.cu` and `glm_batch.cu`, replaces software-emulated `__vsubss4` in all Q6_K dot paths with 2-op `q6_m32`, and unlocks `MAYA_GLM_MV_RDNA=1` for `gfx1030`.
+  - **RDNA2 `v_dot2_f32_f16` (`fdot2`) Prompt Attention & DSA Indexer (`MAYA_GLM_PREFILL_FDOT2=1`)**: Adds zero-spill `mla_attn_fdot2_kernel` (2× FMA throughput on both `Q·K` and `P·V`, 2× fewer LDS loads) and `dsa_score_fdot2_kernel` (0.5× LDS, 2× FMA throughput) for 100%-VRAM-resident long-context prefill on 3× W6800.
+  - **Peer-to-Peer Hops & Microbench Suite**: Enables `MAYA_GLM_P2P=1` by default (safe fallback when P2P unavailable) and ships `hip_expert_kernel_bench`, `glm_mv_bench`, and `glm_attn_bench` in `/opt/maya/tests/`.
 
 - **Zero-Spill RDNA2 (`gfx1030`) KDA Recurrence Kernels for GLM-5.3 (`v1.2.8.6`)**:
   - Eliminates the `float reg[64]` register spill (`private_seg_size = 52B → 0B`) in `kda_rec_block` and `kda_rec_win_kernel` under `MAYA_USE_HIP` via a bit-identical 2-pass L2/Infinity-Cache read, fixing ROCm KFD `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` / `PERMISSION_FAULTS: 0x5` write faults on 2-GPU RDNA2.

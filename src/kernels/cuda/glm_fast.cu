@@ -81,7 +81,7 @@ __device__ __forceinline__ float warp_max_shfl(float v) {
 // across the VALU's lanes on RDNA3 (v_permlanex16 with the identity selects for ^16: a row's lane i reads lane i of the
 // other row; DPP row_xmask for 8, 4, 2, 1) instead of through LDS (__shfl_xor_sync is a ds_bpermute on AMD): the same
 // operations on the same values in the same order, so the same bits (glm_attn_bench checks it); elsewhere the shuffles
-#if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx906__))
+#if defined(MAYA_USE_HIP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__) || defined(__gfx906__))
 template<int Mask> __device__ __forceinline__ float lane_swizzle(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), Mask));
 }
@@ -129,14 +129,14 @@ __device__ __forceinline__ float warp_sum_lanes(float v) { return warp_sum_shfl(
 __device__ __forceinline__ float warp_max_lanes(float v) { return warp_max_shfl(v); }
 #endif
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && (defined(__gfx906__) || defined(__GFX10__))
     return warp_sum_lanes(v);
 #else
     return warp_sum_shfl(v);
 #endif
 }
 __device__ __forceinline__ float warp_max(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && (defined(__gfx906__) || defined(__GFX10__))
     return warp_max_lanes(v);
 #else
     return warp_max_shfl(v);
@@ -301,8 +301,10 @@ __device__ __forceinline__ float dot_q5_K(const void* vbq, const block_q8_1* bq8
 //   dp4a * scale: |dp4a| <= 4 * 32 * 128 and |scale| <= 128 fit 16 bits - one mul.wide.s16 for the 32-bit multiply;
 //   the product to float: |p| <= 2^21 < 2^22, so 0x4B400000 + p is the float 1.5 * 2^23 + p exactly and subtracting
 //     1.5 * 2^23 is exact - an add and an FADD for the conversion (the same float as (float) p).
-#if GLMF_SM60
+#if GLMF_SM60 || defined(MAYA_USE_HIP)
 __device__ __forceinline__ int q6_m32(int q) { return (q + 0x60606060) ^ (int) 0x80808080; }
+#endif
+#if GLMF_SM60
 __device__ __forceinline__ int mul_s16(int a, int b) {
     int r;
     asm("mul.wide.s16 %0, %1, %2;" : "=r"(r) : "h"((short) a), "h"((short) b));
@@ -329,6 +331,8 @@ __device__ __forceinline__ float dot_q6_K(const void* vbq, const block_q8_1* bq8
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
 #if GLMF_SM60
         sumf += d8 * i2f_s22(mul_s16(__dp4a(q6_m32(vil | vih), u, 0), sc));
+#elif defined(MAYA_USE_HIP)
+        sumf += d8 * (__dp4a(q6_m32(vil | vih), u, 0) * sc);
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
         sumf += d8 * (__dp4a(vi, u, 0) * sc);
@@ -458,8 +462,8 @@ template<> struct DecW<14> {
             sc[i] = scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if GLMF_SM60
-            vi[i] = q6_m32(vil | vih);   // (dot_q6_K's sm_60 rewrites)
+#if GLMF_SM60 || defined(MAYA_USE_HIP)
+            vi[i] = q6_m32(vil | vih);   // (dot_q6_K's exact 2-op rewrite)
 #else
             vi[i] = __vsubss4(vil | vih, 0x20202020);
 #endif
@@ -2039,7 +2043,7 @@ __device__ __forceinline__ void q6_fields(DecW<14>& D, uint32_t w0, uint32_t w1,
     for (int i = 0; i < 2; ++i) {
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if GLMF_SM60
+#if GLMF_SM60 || defined(MAYA_USE_HIP)
         D.vi[i] = q6_m32(vil | vih);   // (as DecW<14>::load)
 #else
         D.vi[i] = __vsubss4(vil | vih, 0x20202020);
@@ -2371,6 +2375,8 @@ __device__ __forceinline__ int q6_idot(int q, int u) {
     defined(__gfx1102__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     return __builtin_amdgcn_sudot4(true, (int) 0xe0e0e0e0u, true, u, __builtin_amdgcn_sudot4(false, q, true, u, 0, false),
                                    false);
+#elif defined(MAYA_USE_HIP)
+    return __dp4a(q6_m32(q), u, 0);
 #else
     return __dp4a(__vsubss4(q, 0x20202020), u, 0);
 #endif
@@ -5944,11 +5950,17 @@ __device__ __forceinline__ void dwm(const uint8_t* row, int kbx, int iqs, const 
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(tab[q3[l0 + 0]], tab[q3[l0 + 1]]);
+#if defined(MAYA_USE_HIP)
+            const uint4 sgn = hip_fast_signs(aux32 >> (7 * l0 / 2), true);
+            g[l0] = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
+            g[l0 + 1] = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             g[l0] = (int) __vsub4(grid_pos.x ^ signs0, signs0);
             g[l0 + 1] = (int) __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         const int ls = aux32 >> 28;
         const float d = __half2float(bq3->d);
@@ -5969,11 +5981,17 @@ __device__ __forceinline__ void dwm(const uint8_t* row, int kbx, int iqs, const 
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint2 grid_pos = ((const uint2*) tab)[aux8[k0 / 2]];
+#if defined(MAYA_USE_HIP)
+            const uint4 sgn = hip_fast_signs(aux32 >> (7 * k0 / 2), true);
+            g[k0] = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
+            g[k0 + 1] = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             g[k0] = (int) __vsub4(grid_pos.x ^ signs0, signs0);
             g[k0 + 1] = (int) __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         const int ls = aux32 >> 27 | 1;
         const float d = __half2float(bq2->d);
@@ -6018,11 +6036,17 @@ __device__ __forceinline__ void dec_sub(const uint8_t* row, int kbx, int iqs, co
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(tab[q3[l0 + 0]], tab[q3[l0 + 1]]);
+#if defined(MAYA_USE_HIP)
+            const uint4 sgn = hip_fast_signs(aux32 >> (7 * l0 / 2), true);
+            o.g[l0] = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
+            o.g[l0 + 1] = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             o.g[l0] = (int) __vsub4(grid_pos.x ^ signs0, signs0);
             o.g[l0 + 1] = (int) __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         o.ls = aux32 >> 28;
         o.a = __half2float(bq3->d);
@@ -6034,11 +6058,17 @@ __device__ __forceinline__ void dec_sub(const uint8_t* row, int kbx, int iqs, co
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint2 grid_pos = ((const uint2*) tab)[aux8[k0 / 2]];
+#if defined(MAYA_USE_HIP)
+            const uint4 sgn = hip_fast_signs(aux32 >> (7 * k0 / 2), true);
+            o.g[k0] = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
+            o.g[k0 + 1] = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             o.g[k0] = (int) __vsub4(grid_pos.x ^ signs0, signs0);
             o.g[k0 + 1] = (int) __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         o.ls = aux32 >> 27 | 1;
         o.a = __half2float(bq2->d);
@@ -6464,7 +6494,8 @@ bool mv_rdna_device() {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
         on = std::strncmp(prop.gcnArchName, mode > 0 ? "gfx11" : "gfx115", mode > 0 ? 5 : 6) == 0 ||
-             std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+             std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ||
+             (mode > 0 && std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0);
         cached_device = device;
         note_mv(device, on);
     }
@@ -8036,6 +8067,7 @@ bool rdna3_expert_device(bool allow_gfx1151 = true, bool allow_gfx906 = false) {
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return false;
     static thread_local int cached_device = -1;
+    static thread_local bool gfx1030 = false;
     static thread_local bool gfx1100 = false;
     static thread_local bool gfx1151 = false;
     static thread_local bool gfx120x = false;
@@ -8043,13 +8075,14 @@ bool rdna3_expert_device(bool allow_gfx1151 = true, bool allow_gfx906 = false) {
     if (cached_device != device) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+        gfx1030 = std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0;
         gfx1100 = std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
         gfx1151 = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0;
         gfx120x = std::strncmp(prop.gcnArchName, "gfx120", 6) == 0;
         gfx906 = std::strncmp(prop.gcnArchName, "gfx906", 6) == 0;
         cached_device = device;
     }
-    return gfx1100 || gfx120x || (allow_gfx1151 && gfx1151) || (allow_gfx906 && gfx906);
+    return gfx1030 || gfx1100 || gfx120x || (allow_gfx1151 && gfx1151) || (allow_gfx906 && gfx906);
 }
 // IQ2_S gate/up (Maya-M's) on IQ2_XXS's tuned path above - opt-in (MAYA_GLM_GU22_TUNED=1) until it is measured end
 // to end: the expert bench's sweep (--exact, gu22/down18) found it bit-identical to the original kernel on gfx1100 and

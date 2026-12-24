@@ -68,6 +68,14 @@ __device__ __forceinline__ float warp_sum(float v) {
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false));
     v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false));
     return v;
+#elif defined(MAYA_USE_HIP) && defined(__GFX10__)
+    const int i = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xf, 0xf, false));
+    return v;
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -82,12 +90,54 @@ __device__ __forceinline__ float warp_max(float v) {
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, false)));
     v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, false)));
     return v;
+#elif defined(MAYA_USE_HIP) && defined(__GFX10__)
+    const int i = __builtin_bit_cast(int, v);
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xf, 0xf, false)));
+    return v;
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 #endif
 }
+
+#if defined(MAYA_USE_HIP)
+typedef _Float16 glmb_h2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ uint32_t glmb_pack_h2(float a, float b) {
+    const glmb_h2 v = {(_Float16) a, (_Float16) b};
+    return __builtin_bit_cast(uint32_t, v);
+}
+__device__ __forceinline__ float glmb_fdot2(uint32_t a, uint32_t b, float c) {
+#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(glmb_h2, a), __builtin_bit_cast(glmb_h2, b), c, false);
+#else
+    const glmb_h2 va = __builtin_bit_cast(glmb_h2, a), vb = __builtin_bit_cast(glmb_h2, b);
+    return fmaf((float) va[1], (float) vb[1], fmaf((float) va[0], (float) vb[0], c));
+#endif
+}
+bool prefill_fdot2_device() {
+    static const bool env_on = [] {
+        const char* v = std::getenv("MAYA_GLM_PREFILL_FDOT2");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!env_on) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return false;
+    static std::atomic<int> cache[16]{};   // 0: unknown, 1: gfx1030, -1: other
+    int c = cache[dev].load(std::memory_order_relaxed);
+    if (c == 0) {
+        hipDeviceProp_t prop{};
+        c = (hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0) ? 1 : -1;
+        cache[dev].store(c, std::memory_order_relaxed);
+        if (c > 0) std::fprintf(stderr, "glm_batch: CUDA%d prompt attention & DSA indexer on RDNA2 fdot2 (v_dot2_f32_f16)\n", dev);
+    }
+    return c > 0;
+}
+#endif
 // block-wide sum; every thread gets the total.  sh: >= 32 floats.  blockDim % 32 == 0.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -674,6 +724,78 @@ __global__ void __launch_bounds__(256) dsa_score_tiled_kernel(const float* __res
     }
 }
 
+#if defined(MAYA_USE_HIP)
+// RDNA2 (gfx1030) FP16-operand / FP32-accumulate DSA indexer using v_dot2_f32_f16 (2x ALU throughput, 0.5x LDS).
+__global__ void __launch_bounds__(256) dsa_score_fdot2_kernel(const float* __restrict__ iq,
+                                                              const float* __restrict__ pooled,
+                                                              const float* __restrict__ iw, int p0, int kpool, int T,
+                                                              int max_vis, float* __restrict__ score, int score_ld) {
+    constexpr int H = 32, K = 128, R = TS_T * H;
+    __shared__ uint32_t As[TS_K / 2][R + 2];        // [k/2][row], half2
+    __shared__ uint32_t Bs[TS_K / 2][TS_P + 2];     // [k/2][pool], half2
+    __shared__ float red[4][TS_T][TS_P];
+    const int t0 = blockIdx.y * TS_T, pbeg = blockIdx.x * TS_P;
+    const int t_last = min(T, t0 + TS_T) - 1;
+    if (pbeg >= (p0 + t_last + 1) / kpool) return;
+    const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    float acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += TS_K) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = tid + 256 * q, r = idx >> 3, kk = (idx & 7) * 2;
+            const int t = t0 + (r >> 5);
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t < T) v = *(const float4*) (iq + ((size_t) t * H + (r & 31)) * K + k0 + kk * 2);
+            As[kk + 0][r] = glmb_pack_h2(v.x, v.y);
+            As[kk + 1][r] = glmb_pack_h2(v.z, v.w);
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int idx = tid + 256 * q, pp = idx >> 3, kk = (idx & 7) * 2;
+            const int p = pbeg + pp;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (p < max_vis) v = *(const float4*) (pooled + (size_t) p * K + k0 + kk * 2);
+            Bs[kk + 0][pp] = glmb_pack_h2(v.x, v.y);
+            Bs[kk + 1][pp] = glmb_pack_h2(v.z, v.w);
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int kk = 0; kk < TS_K / 2; ++kk) {
+            const uint4 a0 = *(const uint4*) &As[kk][ty * 8], a1 = *(const uint4*) &As[kk][ty * 8 + 4];
+            const uint4 b = *(const uint4*) &Bs[kk][tx * 4];
+            const uint32_t a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const uint32_t bb[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = glmb_fdot2(a[i], bb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    const int tt = ty >> 2, qh = ty & 3, t = t0 + tt;
+    float wv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) wv[i] = t < T ? iw[(size_t) t * H + qh * 8 + i] : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sum += fmaxf(acc[i][j], 0.0f) * wv[i];
+        red[qh][tt][tx * 4 + j] = sum;
+    }
+    __syncthreads();
+    {
+        const int ot = tid >> 6, op = tid & 63, tok = t0 + ot, p = pbeg + op;
+        if (tok < T && p < (p0 + tok + 1) / kpool)
+            score[(size_t) tok * score_ld + p] = red[0][ot][op] + red[1][ot][op] + red[2][ot][op] + red[3][ot][op];
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restrict__ score, int score_ld, int p0,
                                                           int kpool, int top_pools_max, int tail, int n_sel_max,
                                                           int* __restrict__ cells_all, int* __restrict__ n_sel_out) {
@@ -810,6 +932,120 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
         o[tid + 256] = acc1[hh] * inv;
     }
 }
+
+#if defined(MAYA_USE_HIP)
+// RDNA2 (gfx1030) MLA prompt attention using v_dot2_f32_f16 (fdot2) for both Q.K and P.V:
+// halves Q VGPRs (16 -> 8 half2), halves LDS loads in Q.K and P.V, doubles FMA throughput, 0 spill.
+__global__ void __launch_bounds__(256) mla_attn_fdot2_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+                                                             const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
+                                                             int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+    constexpr int KV = 512;
+    extern __shared__ float sm[];
+    uint16_t* sL = (uint16_t*) sm;   // MB_CH x KV, FP16
+    float* sP = sm + MB_CH * KV / 2; // MB_HG x MB_CH (F32 scores -> FP16 weights in lower half)
+    uint16_t* sPh = (uint16_t*) sP;
+    __shared__ float s_m[MB_HG], s_l[MB_HG], s_scale[MB_HG];
+    __shared__ int s_cell[MB_CH];
+    const int t = blockIdx.x, h0 = blockIdx.y * MB_HG, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    uint32_t q0h[8], q1h[8];
+    {
+        const float* qa = q_abs + ((size_t) t * n_head + h0 + 2 * warp) * KV;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = 2 * lane + 64 * j;
+            q0h[j] = glmb_pack_h2(qa[c], qa[c + 1]);
+            q1h[j] = glmb_pack_h2(qa[KV + c], qa[KV + c + 1]);
+        }
+    }
+    float acc0[MB_HG], acc1[MB_HG];
+#pragma unroll
+    for (int hh = 0; hh < MB_HG; ++hh) acc0[hh] = acc1[hh] = 0.0f;
+    if (tid < MB_HG) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    for (int s0 = 0; s0 < ns; s0 += MB_CH) {
+        __syncthreads();
+        if (tid < MB_CH) s_cell[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
+        __syncthreads();
+        for (int i = tid; i < MB_CH * KV / 4; i += blockDim.x) {
+            const int s = i / (KV / 4), c4 = i - s * (KV / 4);
+            const int cell = s_cell[s];
+            ((uint2*) sL)[i] = cell < 0 ? make_uint2(0u, 0u)
+                               : q8 ? lat8_h4(lat8_rec(lat, KV, cell), KV, c4)
+                                    : ((const uint2*) (lat + (size_t) KV * cell))[c4];
+        }
+        __syncthreads();
+        for (int s = 0; s < MB_CH; ++s) {
+            const uint32_t* sL2 = (const uint32_t*) (sL + s * KV);
+            float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t lh = sL2[lane + 32 * j];
+                a0 = glmb_fdot2(q0h[j], lh, a0);
+                a1 = glmb_fdot2(q1h[j], lh, a1);
+            }
+            a0 = warp_sum(a0);
+            a1 = warp_sum(a1);
+            if (lane == 0) {
+                const bool ok = s_cell[s] >= 0;
+                sP[(2 * warp) * MB_CH + s] = ok ? a0 * scale : -INFINITY;
+                sP[(2 * warp + 1) * MB_CH + s] = ok ? a1 * scale : -INFINITY;
+            }
+        }
+        __syncthreads();
+        uint16_t ew[2];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = 2 * warp + hh;
+            const float v = sP[h * MB_CH + lane];
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, warp_max(v));
+            const float e = (v == -INFINITY) ? 0.0f : expf(v - m_new);
+            const float l = warp_sum(e);
+            ew[hh] = __half_as_ushort(__float2half(e));
+            if (lane == 0) {
+                const float sc = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                s_scale[h] = sc;
+                s_l[h] = s_l[h] * sc + l;
+                s_m[h] = m_new;
+            }
+        }
+        __syncthreads();
+        sPh[(2 * warp) * MB_CH + lane] = ew[0];
+        sPh[(2 * warp + 1) * MB_CH + lane] = ew[1];
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < MB_HG; ++hh) {
+            const float sc = s_scale[hh];
+            acc0[hh] *= sc;
+            acc1[hh] *= sc;
+        }
+        for (int s = 0; s < MB_CH; s += 2) {
+            const uint32_t l0 = (uint32_t) sL[s * KV + tid] | ((uint32_t) sL[(s + 1) * KV + tid] << 16);
+            const uint32_t l1 = (uint32_t) sL[s * KV + tid + 256] | ((uint32_t) sL[(s + 1) * KV + tid + 256] << 16);
+            const int sp_idx = s >> 1;
+#pragma unroll
+            for (int hh = 0; hh < MB_HG; ++hh) {
+                const uint32_t ph = ((const uint32_t*) (sPh + hh * MB_CH))[sp_idx];
+                acc0[hh] = glmb_fdot2(ph, l0, acc0[hh]);
+                acc1[hh] = glmb_fdot2(ph, l1, acc1[hh]);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int hh = 0; hh < MB_HG; ++hh) {
+        const float L = s_l[hh];
+        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+        float* o = ctx + ((size_t) t * n_head + h0 + hh) * KV;
+        o[tid] = acc0[hh] * inv;
+        o[tid + 256] = acc1[hh] * inv;
+    }
+}
+#endif
 
 #if !defined(MAYA_USE_HIP)
 // The same attention on the tensor cores (sm_70+): block = (token, 16 heads), 8 warps.  The token's cells are walked
@@ -2738,6 +2974,15 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
     }
 #endif
     if (tiled && idx_heads == 32 && key_dim == 128) {
+#if defined(MAYA_USE_HIP)
+        static const bool want_fdot2 = getenv("MAYA_GLM_DSA_SCORE") == nullptr || std::atoi(getenv("MAYA_GLM_DSA_SCORE")) == 2;
+        if (want_fdot2 && prefill_fdot2_device()) {
+            dsa_score_fdot2_kernel<<<dim3((unsigned) ((max_vis + TS_P - 1) / TS_P), (unsigned) ((T + TS_T - 1) / TS_T)), 256,
+                                     0, s>>>(iq, pooled, iw, p0, kpool, T, max_vis, score, score_ld);
+            check("dsa_score_fdot2");
+            return;
+        }
+#endif
         dsa_score_tiled_kernel<<<dim3((unsigned) ((max_vis + TS_P - 1) / TS_P), (unsigned) ((T + TS_T - 1) / TS_T)), 256,
                                  0, s>>>(iq, pooled, iw, p0, kpool, T, max_vis, score, score_ld);
         check("dsa_score_tiled");
@@ -2943,6 +3188,13 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             }
             cudaGetLastError();
         }
+        return;
+    }
+#endif
+#if defined(MAYA_USE_HIP)
+    if (prefill_fdot2_device()) {
+        mla_attn_fdot2_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        check("mla_attn_fdot2");
         return;
     }
 #endif

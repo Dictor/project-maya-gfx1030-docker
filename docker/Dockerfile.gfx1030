@@ -285,6 +285,9 @@ RUN --mount=type=cache,id=project-maya-gfx1030-ccache,target=/root/.cache/ccache
         maya \
         maya-hy4 \
         glm_model_test \
+        hip_expert_kernel_bench \
+        glm_mv_bench \
+        glm_attn_bench \
         hy4_plan_test \
         hy4_engram_ram_test \
         hy4_pipe_plan_test \
@@ -566,12 +569,17 @@ def extract_gfx1030_hsaco(obj: pathlib.Path, tmpd: str) -> tuple[str, pathlib.Pa
 
 gpu_lines = []
 with tempfile.TemporaryDirectory() as tmpd:
-    for obj_rel in (
-        "CMakeFiles/maya-hy4.dir/src/ds4/ds4_iq.cu.o",
-        "CMakeFiles/maya-hy4.dir/src/hy4/hy4_kernels.cu.o",
-        "CMakeFiles/maya-hy4.dir/src/hy4/hy4_vision.cu.o",
+    glm_fast_obj = next(pathlib.Path("/build-hip").rglob("glm_fast.cu.o"), None)
+    glm_batch_obj = next(pathlib.Path("/build-hip").rglob("glm_batch.cu.o"), None)
+    assert glm_fast_obj is not None and glm_fast_obj.is_file(), "Missing HIP object: glm_fast.cu.o"
+    assert glm_batch_obj is not None and glm_batch_obj.is_file(), "Missing HIP object: glm_batch.cu.o"
+    for obj in (
+        pathlib.Path("/build-hip/CMakeFiles/maya-hy4.dir/src/ds4/ds4_iq.cu.o"),
+        pathlib.Path("/build-hip/CMakeFiles/maya-hy4.dir/src/hy4/hy4_kernels.cu.o"),
+        pathlib.Path("/build-hip/CMakeFiles/maya-hy4.dir/src/hy4/hy4_vision.cu.o"),
+        glm_fast_obj,
+        glm_batch_obj,
     ):
-        obj = pathlib.Path("/build-hip") / obj_rel
         assert obj.is_file(), f"Missing HIP object: {obj}"
         gfx_tgt, hsaco = extract_gfx1030_hsaco(obj, tmpd)
         assert hsaco.stat().st_size > 0, f"Empty gfx1030 code object extracted from {obj}"
@@ -599,8 +607,13 @@ with tempfile.TemporaryDirectory() as tmpd:
             spills = [int(x) for x in re.findall(r"spill_vgpr_count:\s*(\d+)", notes)]
             if spills:
                 max_spill_vgpr = max(spills)
+            hot_names = (
+                "attn_fdot2", "widen_rows_f16", "widen_heads_f16", "moe_sort",
+                "kda_rec_kernel", "kda_rec_layers_kernel", "kda_rec_win_kernel",
+                "mla_attn_fdot2_kernel", "dsa_score_fdot2_kernel",
+            )
             for kblock in re.split(r"\n\s*-\s+\.", notes):
-                if any(h in kblock for h in ("attn_fdot2", "widen_rows_f16", "widen_heads_f16", "moe_sort")):
+                if any(h in kblock for h in hot_names):
                     sc = [int(x) for x in re.findall(r"(?:private|scratch)_segment_fixed_size:\s*(\d+)", kblock)]
                     if sc:
                         hot_scratch = max(hot_scratch, max(sc))
@@ -623,6 +636,18 @@ with tempfile.TemporaryDirectory() as tmpd:
             for kname in ("widen_rows_f16", "widen_heads_f16", "attn_fdot2_kernel", "attn_fdot2_64h_kernel"):
                 matches = [b for b in fn_blocks if re.match(rf"^[0-9a-f]+\s+<[^>]*{kname}[^>]*>:", b)]
                 assert matches, f"Missing {kname} symbol in gfx1030 hy4_kernels.cu.o"
+        elif obj.name == "glm_fast.cu.o":
+            assert hot_scratch == 0, f"FAIL: non-zero kda_rec scratch_segment_fixed_size={hot_scratch} in glm_fast.cu.o: {summary}"
+            for req in ("v_dot4_i32_i8", "v_permlanex16_b32", "row_xmask"):
+                assert counts[req] > 0, f"Expected {req} > 0 in gfx1030 glm_fast.cu.o: {summary}"
+        elif obj.name == "glm_batch.cu.o":
+            assert hot_scratch == 0, f"FAIL: non-zero fdot2 scratch_segment_fixed_size={hot_scratch} in glm_batch.cu.o: {summary}"
+            for req in ("v_dot2_f32_f16", "v_permlanex16_b32", "row_xmask"):
+                assert counts[req] > 0, f"Expected {req} > 0 in gfx1030 glm_batch.cu.o: {summary}"
+            fn_blocks = re.split(r"(?=^[0-9a-f]+\s+<[^>]+>:)", dis, flags=re.M)
+            for kname in ("mla_attn_fdot2_kernel", "dsa_score_fdot2_kernel"):
+                matches = [b for b in fn_blocks if re.match(rf"^[0-9a-f]+\s+<[^>]*{kname}[^>]*>:", b)]
+                assert matches, f"Missing {kname} symbol in gfx1030 glm_batch.cu.o"
 
 pathlib.Path("/out/gfx1030-isa-check.txt").write_text("\n".join(gpu_lines) + "\n", encoding="utf-8")
 print("=== gfx1030 Offload ISA Check PASSED ===")
@@ -635,6 +660,9 @@ shutil.copy2("/build-vision/bin/maya-vision", "/out/vision/maya-vision")
 shutil.copy2("/build-vision-cpu/bin/maya-vision", "/out/vision-cpu/maya-vision")
 for t in (
     "glm_model_test",
+    "hip_expert_kernel_bench",
+    "glm_mv_bench",
+    "glm_attn_bench",
     "hy4_plan_test",
     "hy4_engram_ram_test",
     "hy4_pipe_plan_test",

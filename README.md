@@ -5,7 +5,7 @@
 <p align="center">
   <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
   Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.8</code> (also tagged <code>:1.2.8.8</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.9</code> (also tagged <code>:1.2.8.9</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
@@ -18,7 +18,12 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.8`)
+## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.9`)
+
+- **RDNA2 (`gfx1030`) `sgemm_bf16` → `Type_HH_HPA`, Custom 0-Spill `hc_proj_bf16_kernel`, and `PREFILL_BLAS` Fix (`v1.2.8.9`)**:
+  - Eliminates slow FP32 `hipblasSgemm` fallback across `kda_proj` (`Ly.f_b`, `Ly.g_b`), `dsa_proj` (`Ly.idx_q_b` via `B.qr16`), `route` (`Ly.router`), and `mtp_cache` (`Ly.idx_k`/`Ly.idx_gate`) by adding sliced `Type_HH_HPA` paths to both `sgemm_bf16` and `sgemm_bf16_x16`.
+  - Adds a dedicated 0-spill wave32 FP32×BF16 `hc_proj_bf16_kernel` (`8` warps × `3` rows = `24` outputs, single coalesced `S->R` LDS pass, exact FP32 math) to replace `hipblasSgemm(M=24)` in `hc_read`.
+  - Fixes the HIP `MAYA_GLM_PREFILL_BLAS` weight scratch sizing bug (`+ E` → `+ kF16ExpertRows * E`, restoring `gu_rows = 512` instead of `1`) and fuses `swiglu_rows_h16` directly into `H16` in `run_blas_q`.
 
 - **RDNA2 (`gfx1030`) `Type_HH_HPA` Prefill GEMM + Auto Sub-Batch + Fast IQ2 Dequant (`v1.2.8.8`)**:
   - Replaces rocBLAS's un-tuned ~1.8 TFLOPS `Type_HS_HPA_fallback` (`FP16×FP16→FP32`) with the 972 KB tuned ~30 TFLOPS `Type_HH_HPA` (`FP16×FP16→FP16`, F32 accumulate) + zero-VRAM in-place backwards `widen_rows_f16_kernel` across all GLM-5.3 dense, KDA/DSA mixer, shared-expert, MLA batched, and `PREFILL_BLAS` GEMMs (`MAYA_GLM_PREFILL_HH=1`).

@@ -250,6 +250,74 @@ __global__ void __launch_bounds__(256) widen_heads_f16_kernel(float* __restrict_
         __syncthreads();
     }
 }
+__device__ __forceinline__ float hc_warp_sum(float v) {
+#if defined(__GFX10__)
+    const int i = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(i, i, 0x76543210, 0xfedcba98, false, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x168, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x164, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x162, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    return v;
+#endif
+}
+// RDNA2 (gfx1030): hc_read projects S->R [T][4*E] (F32) by fn [24][4*E] (BF16) -> mix [T][24] (F32).
+// fn is ~768 KB (fits in L2/Infinity Cache), whereas hipblasSgemm(M=24) hits slow fallback paths.
+// 1 block per token, 256 threads (8 wave32s, 3 output rows/warp = 24), reading R once into LDS with exact F32 math.
+__global__ void __launch_bounds__(256) hc_proj_bf16_kernel(const uint16_t* __restrict__ fn,
+                                                           const float* __restrict__ R,
+                                                           float* __restrict__ mix, int K, int T) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = warp * 3;
+    const float* Rt = R + (size_t) t * K;
+    const uint16_t* w0 = fn + (size_t) (m0 + 0) * K;
+    const uint16_t* w1 = fn + (size_t) (m0 + 1) * K;
+    const uint16_t* w2 = fn + (size_t) (m0 + 2) * K;
+    __shared__ float sR[1024];
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int k_rem = K - k0;
+        const int n4 = (k_rem >= 1024 ? 1024 : k_rem) >> 2;
+        if (tid < n4) ((float4*) sR)[tid] = ((const float4*) (Rt + k0))[tid];
+        __syncthreads();
+        for (int j = lane; j < n4; j += 32) {
+            const float4 r = ((const float4*) sR)[j];
+            const uint2 u0 = ((const uint2*) (w0 + k0))[j];
+            const uint2 u1 = ((const uint2*) (w1 + k0))[j];
+            const uint2 u2 = ((const uint2*) (w2 + k0))[j];
+            a0 = fmaf(r.x, __uint_as_float(u0.x << 16), a0);
+            a0 = fmaf(r.y, __uint_as_float(u0.x & 0xffff0000u), a0);
+            a0 = fmaf(r.z, __uint_as_float(u0.y << 16), a0);
+            a0 = fmaf(r.w, __uint_as_float(u0.y & 0xffff0000u), a0);
+            a1 = fmaf(r.x, __uint_as_float(u1.x << 16), a1);
+            a1 = fmaf(r.y, __uint_as_float(u1.x & 0xffff0000u), a1);
+            a1 = fmaf(r.z, __uint_as_float(u1.y << 16), a1);
+            a1 = fmaf(r.w, __uint_as_float(u1.y & 0xffff0000u), a1);
+            a2 = fmaf(r.x, __uint_as_float(u2.x << 16), a2);
+            a2 = fmaf(r.y, __uint_as_float(u2.x & 0xffff0000u), a2);
+            a2 = fmaf(r.z, __uint_as_float(u2.y << 16), a2);
+            a2 = fmaf(r.w, __uint_as_float(u2.y & 0xffff0000u), a2);
+        }
+        __syncthreads();
+    }
+    a0 = hc_warp_sum(a0);
+    a1 = hc_warp_sum(a1);
+    a2 = hc_warp_sum(a2);
+    if (lane == 0) {
+        float* out = mix + (size_t) t * 24 + m0;
+        out[0] = a0;
+        out[1] = a1;
+        out[2] = a2;
+    }
+}
 bool prefill_hh_on() {
     static const bool env_ok = [] {
         const char* v = getenv("MAYA_GLM_PREFILL_HH");
@@ -1348,7 +1416,8 @@ static std::pair<int64_t, int64_t> weight_scratch(const Glm5Geometry& g, bool ha
     // Make sure the scratch covers it on models where that exceeds the products above - only when the setting is on
     // (HIP's default is 0, MMQ only): a default start keeps the scratch, and the pool's slots, as before
     const char* blas = getenv("MAYA_GLM_PREFILL_BLAS");
-    if (blas != nullptr && std::atoi(blas) > 0) w16 = std::max<int64_t>(w16, (int64_t) 2 * g.n_ff_exp * E + E);
+    if (blas != nullptr && std::atoi(blas) > 0)
+        w16 = std::max<int64_t>(w16, (int64_t) 2 * g.n_ff_exp * E + (int64_t) kF16ExpertRows * E);
 #endif
     return {w16, w32};
 }
@@ -2398,7 +2467,26 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     // Y[t][N] (row stride ldy) = alpha * X[t][K] (F32, row stride ldx) . W[N][K]^T, W BF16 (widened in slices, TF32, or BF16 TC)
     const auto sgemm_bf16 = [&](const uint16_t* W, int N, int Kd, const float* X, int ldx, float* Y, int ldy, int Tn,
                                 float alpha) {
-#if !defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP)
+        if (prefill_hh_on() && Tn > 0 && ldx == Kd && ldy >= N && ldy <= INT_MAX / 2) {
+            const int64_t x_need = (int64_t) Tn * Kd;
+            const int64_t w_cap = 2 * S->w32_elems - x_need;
+            if (w_cap >= Kd) {
+                uint16_t* x16 = (uint16_t*) S->w32;
+                uint16_t* w16 = x16 + x_need;
+                gb::f32_to_f16(X, x16, x_need, s);
+                const int rows = (int) std::max<int64_t>(1, std::min<int64_t>(N, w_cap / Kd));
+                for (int r0 = 0; r0 < N; r0 += rows) {
+                    const int n = std::min(rows, N - r0);
+                    bf16_to_f16<<<256, 256, 0, s>>>(W + (size_t) r0 * Kd, w16, (int64_t) n * Kd);
+                    const cublasStatus_t st = gemm_hh_widen(S->blas, n, Tn, Kd, alpha, w16, Kd, x16, Kd, zero, Y + r0, ldy, s);
+                    gemm_fail(st, "gemm bf16 hh", w16, x16, Y + r0, n, Tn, Kd, Kd, Kd, ldy);
+                    blas_ck(st, "gemm bf16 hh");
+                }
+                return;
+            }
+        }
+#else
         if (prefill_bf16_tc_on() && Tn > 0 && (int64_t) Tn * Kd <= 2 * S->w32_elems && Tn <= N) {
             uint16_t* xbf = (uint16_t*) S->w32;
             f32_to_bf16_rows(X, ldx, xbf, Tn, Kd, s);
@@ -2464,12 +2552,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     const auto sgemm_bf16_x16 = [&](const uint16_t* W, int N, int Kd, const float* xs, const uint16_t* x16, int ldx,
                                     float* Y, int ldy, int Tn, float alpha) {
 #if defined(MAYA_USE_HIP)
-        if (prefill_hh_on() && Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems && ldy >= N && ldy <= INT_MAX / 2) {
+        if (prefill_hh_on() && Tn > 0 && ldy >= N && ldy <= INT_MAX / 2 && 2 * S->w32_elems >= Kd) {
             uint16_t* w16 = (uint16_t*) S->w32;
-            bf16_to_f16<<<256, 256, 0, s>>>(W, w16, (int64_t) N * Kd);
-            const cublasStatus_t st = gemm_hh_widen(S->blas, N, Tn, Kd, alpha, w16, Kd, x16, ldx, zero, Y, ldy, s);
-            gemm_fail(st, "gemm bf16_w x16 hh", w16, x16, Y, N, Tn, Kd, Kd, ldx, ldy);
-            blas_ck(st, "gemm bf16_w x16 hh");
+            const int rows = (int) std::max<int64_t>(1, std::min<int64_t>(N, (2 * S->w32_elems) / Kd));
+            for (int r0 = 0; r0 < N; r0 += rows) {
+                const int n = std::min(rows, N - r0);
+                bf16_to_f16<<<256, 256, 0, s>>>(W + (size_t) r0 * Kd, w16, (int64_t) n * Kd);
+                const cublasStatus_t st = gemm_hh_widen(S->blas, n, Tn, Kd, alpha, w16, Kd, x16, ldx, zero, Y + r0, ldy, s);
+                gemm_fail(st, "gemm bf16_w x16 hh", w16, x16, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
+                blas_ck(st, "gemm bf16_w x16 hh");
+            }
             return;
         }
 #else
@@ -2617,6 +2709,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (block_out != nullptr) ablate(const_cast<float*>(block_out), (int) T, s);
         if (!g.mhc()) { glmpf::res_read(pio, block_out, norm, err); return; }   // glm-dsa B9.1: plain residual
         gb::hc_update(block_out, S->R, S->post, S->comb, S->ss, T, E, s);
+#if defined(MAYA_USE_HIP)
+        if (prefill_hh_on() && T > 0 && ((4 * E) & 3) == 0 && (((uintptr_t) fn) & 7) == 0 && (((uintptr_t) S->R) & 15) == 0) {
+            hc_proj_bf16_kernel<<<(unsigned) T, 256, 0, s>>>(fn, S->R, S->mix, 4 * E, T);
+        } else
+#endif
         sgemm_bf16(fn, 24, 4 * E, S->R, 4 * E, S->mix, 24, T, 1.0f);
         gb::HcFinishArgs h;
         h.mix = S->mix;
@@ -3387,8 +3484,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     hgemm_cached(dsa_pre[3], Ly.idx_q_b_x, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
                                  g.idx_heads * g.idx_key, tn, dsa_scratch, dsa_scratch_elems);
                 else
-                    sgemm_bf16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, g.q_lora, B.iq,
-                               g.idx_heads * g.idx_key, tn, 1.0f);
+                    sgemm_bf16_x16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, B.qr16, g.q_lora, B.iq,
+                                   g.idx_heads * g.idx_key, tn, 1.0f);
                 S->mark("dsa_proj", s);
                 const int max_vis = (pt + tn) / kp;
                 // dsa_score + dsa_select in one pass where it runs (MAYA_GLM_PROMPT_DSA): the same cells
@@ -3631,7 +3728,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         S->mark("shexp", s);
         if (g.arch == GlmArch::GlmDsa) { if (!glmpf::route(pio, Ly.router_w, Ly.router_type, Ly.router_bias, M.logits, M.ids, M.rw, err)) return false; } else {   // glm-dsa B9.1: F32 router, HF norm
-        sgemm_bf16(Ly.router, NE, E, S->x, E, M.logits, NE, T, 1.0f);
+        sgemm_bf16_x16(Ly.router, NE, E, S->x, S->x16, E, M.logits, NE, T, 1.0f);
         gb::route(M.logits, Ly.router_bias, NE, K, g.w_scale, g.norm_w != 0, T, M.ids, M.rw, s); }
         gb::expert_count(M.ids, T * K, NE, M.counts, M.rank, s);
         gb::copy_i32(M.counts, S->h_counts, NE, s);   // (not a copy: the engine may be busy with x, x_down)
@@ -4490,22 +4587,31 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         "gemm q gate/up");
 #endif
             }
-            gb::swiglu_rows(G2, G2, nrows, nff, g.swiglu_exp, s, 2 * nff);
             mmq::to_f16(Ly.d_type, blob + Ly.down_off, S->w16, wdn, s);
             uint16_t* H16 = S->w16 + wdn;
-            for (int c0 = 0; c0 < nrows; c0 += dn_rows) {
-                const int n = std::min(dn_rows, nrows - c0);
-                x3::rows_f16(G2 + (size_t) c0 * ldg, ldg, nullptr, n, nff, H16, s);
 #if defined(MAYA_USE_HIP)
-                blas_ck(gemm_hh_widen(S->blas, E, n, nff, one, S->w16, nff, H16, nff, zero,
-                                      GU + (size_t) c0 * E, E, s),
+            if (nrows <= dn_rows) {
+                gb::swiglu_rows_h16(G2, H16, nrows, nff, g.swiglu_exp, s);
+                blas_ck(gemm_hh_widen(S->blas, E, nrows, nff, one, S->w16, nff, H16, nff, zero, GU, E, s),
                         "gemm q down");
-#else
-                blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, S->w16, CUDA_R_16F, nff, H16,
-                                     CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E, CUBLAS_COMPUTE_32F,
-                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                        "gemm q down");
+            } else
 #endif
+            {
+                gb::swiglu_rows(G2, G2, nrows, nff, g.swiglu_exp, s, 2 * nff);
+                for (int c0 = 0; c0 < nrows; c0 += dn_rows) {
+                    const int n = std::min(dn_rows, nrows - c0);
+                    x3::rows_f16(G2 + (size_t) c0 * ldg, ldg, nullptr, n, nff, H16, s);
+#if defined(MAYA_USE_HIP)
+                    blas_ck(gemm_hh_widen(S->blas, E, n, nff, one, S->w16, nff, H16, nff, zero,
+                                          GU + (size_t) c0 * E, E, s),
+                            "gemm q down");
+#else
+                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, S->w16, CUDA_R_16F, nff, H16,
+                                         CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "gemm q down");
+#endif
+                }
             }
         };
         // in set order: runs of lighter experts through MMQ (run_set over the run), the heavy ones alone through cuBLAS
@@ -5125,8 +5231,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             gb::rms_rows(hid, Ly.attn_norm, g.norm_eps, Tv, E, S->x, S->x16, s);
             if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_rows(S->x, E, 0, 1, E, Tv, S->x16, s);   // glm-dsa B15.1
             hgemm_q(Ly.kv_a, g.kv_lora, E, S->x16, E, kv, g.kv_lora, Tv, 0.0f);
-            sgemm_bf16(Ly.idx_k, g.idx_key, E, S->x, E, ik, g.idx_key, Tv, 1.0f);
-            sgemm_bf16(Ly.idx_gate, g.idx_key, E, S->x, E, ig, g.idx_key, Tv, 1.0f);
+            sgemm_bf16_x16(Ly.idx_k, g.idx_key, E, S->x, S->x16, E, ik, g.idx_key, Tv, 1.0f);
+            sgemm_bf16_x16(Ly.idx_gate, g.idx_key, E, S->x, S->x16, E, ig, g.idx_key, Tv, 1.0f);
             gb::DsaPrepArgs d;
             d.kv_raw = kv;
             d.kv_norm = Ly.kv_a_norm;

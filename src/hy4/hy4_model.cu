@@ -1000,6 +1000,9 @@ struct Model::Impl {
         int eg_slot = 0;               // (HY4_PP: the Engram slot engram() reads: 0..kPPRing-1)
         int pp_k = 0;                  // (HY4_PP: current chunk index on this stage)
         int pp_slot = 0;               // (HY4_PP: current ring slot k % M on this stage)
+        bool wc_on = false;            // (HY4_ATTN_SUB: per-stage dense F16 weight cache state)
+        size_t wc_used = 0;
+        std::vector<std::pair<const uint8_t*, size_t>> wc_map;
         Stats st;                      // (stage s's counts, merged into engine st at forward end)
     } sh[kMaxPPStages];
     StageHost& shost() { return sh[t_pp_stage]; }
@@ -2893,28 +2896,27 @@ struct Model::Impl {
                                                             : (size_t) 80u << 20;
         return n;
     }
-    bool wc_on = false;
-    size_t wc_used = 0;
-    std::vector<std::pair<const uint8_t*, size_t>> wc_map;   // (a matrix's bytes -> its F16 rows' offset)
     void wc_reset(bool on) {
         static const bool off = std::getenv("HY4_WCACHE") && std::getenv("HY4_WCACHE")[0] == '0';
-        wc_on = on && !off;
-        wc_used = 0;
-        wc_map.clear();
+        StageHost& S = shost();
+        S.wc_on = on && !off;
+        S.wc_used = 0;
+        S.wc_map.clear();
     }
     // matrix w (rows of k values, n of them) as F16 rows in the cache - decoded at its first use while the cache is on;
     // nullptr: off, or no room (the caller decodes it as before)
     const uint16_t* wc_get(Gpu& gp, int type, const uint8_t* w, size_t ld, int k, int n) {
-        if (!wc_on || gp.wcache == nullptr) return nullptr;
-        for (const auto& [p, off] : wc_map)
+        StageHost& S = shost();
+        if (!S.wc_on || gp.wcache == nullptr) return nullptr;
+        for (const auto& [p, off] : S.wc_map)
             if (p == w) return gp.wcache + off;
         const size_t need = (size_t) k * n;
-        if (wc_used + need > wcache_n()) return nullptr;
+        if (S.wc_used + need > wcache_n()) return nullptr;
         (void) ld;
-        if (!iq::f16_rows(type, w, k, n, gp.wcache + wc_used, k, gp.s)) return nullptr;
-        wc_map.push_back({w, wc_used});
-        wc_used += (need + 127) / 128 * 128;
-        return gp.wcache + wc_map.back().second;
+        if (!iq::f16_rows(type, w, k, n, gp.wcache + S.wc_used, k, gp.s)) return nullptr;
+        S.wc_map.push_back({w, S.wc_used});
+        S.wc_used += (need + 127) / 128 * 128;
+        return gp.wcache + S.wc_map.back().second;
     }
     bool all_exps_q40() const {
         if (g.n_expert <= 0 || g.n_layer <= g.n_dense_lead) return false;
@@ -15656,8 +15658,8 @@ struct Model::Impl {
     bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1) {
         if (tp > 1 && tpm != 0) return true;
         const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
-        const int r0 = T <= W ? 0 : T - 1, nr = T <= W ? T : 1;
         const bool in_pp = pp_live.load(std::memory_order_relaxed);
+        const int r0 = (in_pp || T > W) ? (T - 1) : 0, nr = (in_pp || T > W) ? 1 : T;
         if (df.tp_shadow && (size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) {
             if (in_pp) {
                 const int psl = shost().pp_slot;
@@ -18323,7 +18325,7 @@ struct Model::Impl {
         for (int s = 0; s < S; ++s) {
             for (int i = pn.sb[s]; i < pn.sb[s + 1]; ++i) {
                 part_s[s] = part_s[s] || L[(size_t) i].partial();
-                if (s > 0 && L[(size_t) i].eg >= 0) pp.eg_multi = true;
+                if (L[(size_t) i].eg >= 0) pp.eg_multi = true;
             }
         }
         bool okp = true;
@@ -18583,13 +18585,33 @@ struct Model::Impl {
         sh[s].pp_k = k;
         sh[s].pp_slot = slot;
         const size_t a = pp.sb[s], b = pp.sb[s + 1];
+        const int A = (T > W && !maya::ablcap::on()) ? ta() : T;
+        const int E = g.n_embd, hc = g.hc;
         gp.hc_part_ready = false;
         for (size_t i = a; i < b; ++i) {
             Layer& l = L[i];
-            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
-            if (!attention(l, gp, T, p0, err, -1, 0, l.hcf_fn)) return false;
-            const float* next_fn = (i + 1 < b && L[i + 1].eg < 0 && L[i + 1].gpu == l.gpu) ? L[i + 1].hca_fn : nullptr;
-            if (!ffn(l, gp, T, err, -1, 0, next_fn)) return false;
+            if (A < T) {
+                wc_reset(true);
+                for (int r0 = 0; r0 < T; r0 += A) {
+                    const int ts = std::min(A, T - r0);
+                    Gpu gs = gp;
+                    gs.x = gp.x + (size_t) r0 * hc * E;
+                    gs.pos = gp.pos + r0;
+                    gs.row0 = r0;
+                    if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { wc_reset(false); return false; }
+                    if (!attention(l, gs, ts, p0 + r0, err)) { wc_reset(false); return false; }
+                    if (l.dense && !ffn(l, gs, ts, err)) { wc_reset(false); return false; }
+                    gp.eg_armed = gs.eg_armed;
+                    gp.pf_early_il = gs.pf_early_il;
+                }
+                wc_reset(false);
+                if (!l.dense && !ffn(l, gp, T, err)) return false;
+            } else {
+                if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
+                if (!attention(l, gp, T, p0, err, -1, 0, l.hcf_fn)) return false;
+                const float* next_fn = (i + 1 < b && L[i + 1].eg < 0 && L[i + 1].gpu == l.gpu) ? L[i + 1].hca_fn : nullptr;
+                if (!ffn(l, gp, T, err, -1, 0, next_fn)) return false;
+            }
         }
         gp.hc_part_ready = false;
         return true;

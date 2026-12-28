@@ -55,7 +55,19 @@ export HY4_ATTN_FDOT2_DECODE="${HY4_ATTN_FDOT2_DECODE:-1}"
 export HY4_ATTN_64H="${HY4_ATTN_64H:-1}"
 export HY4_ATTN_SUB="${HY4_ATTN_SUB:-512}"
 export HY4_MTP_Q4K="${HY4_MTP_Q4K:-1}"
-export HY4_FETCH="${HY4_FETCH:-auto}"
+if [ -z "${HY4_FETCH:-}" ]; then
+  case "${MAYA_HY4_PARALLEL:-}" in
+    ""|0|1) export HY4_FETCH="auto" ;;
+    *[!0-9]*) export HY4_FETCH="auto" ;;
+    *)
+      if [ "${MAYA_HY4_PARALLEL}" -gt 1 ] 2>/dev/null; then
+        export HY4_FETCH="off"
+      else
+        export HY4_FETCH="auto"
+      fi
+      ;;
+  esac
+fi
 export HY4_FETCH_CACHE="${HY4_FETCH_CACHE:-0}"
 export HY4_CPU_SMT="${HY4_CPU_SMT:-auto}"
 export HY4_HOT="${HY4_HOT:-1}"

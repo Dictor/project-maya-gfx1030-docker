@@ -7615,13 +7615,17 @@ struct Model::Impl {
     std::map<std::string, double> prof_acc;
     // (a step inside a layer's half, synced: the names with a leading space; part0 starts the clock)
     double prof_mark = 0.0;
+    static bool stream_capturing(cudaStream_t s) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+    }
     void part0(Gpu& gp) {
-        if (!prof) return;
+        if (!prof || stream_capturing(gp.s)) return;
         cudaStreamSynchronize(gp.s);
         prof_mark = now_s();
     }
     void part(Gpu& gp, const char* what, int T) {
-        if (!prof) return;
+        if (!prof || stream_capturing(gp.s)) return;
         cudaStreamSynchronize(gp.s);
         const double t = now_s();
         prof_acc[std::string(" ") + what + (T > W ? " (prompt)" : " (token)")] += t - prof_mark;
@@ -9441,16 +9445,43 @@ struct Model::Impl {
                                   out_T_tot, t0);
                 *out_packed = true;
             }
-        } else if (!ok)
-            ok = !gp.blas
-                     ? (o_f16 ? k::rdna_gemm_f16_nn_out16(K, KR, KL, nk8, gp.sP, ldS, ts * H,
-                                                          (uint16_t*) gp.o + (size_t) t0 * H * KL, KL, one, zero, gp.s)
-                              : k::rdna_gemm_f16_nn(K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.o + (size_t) t0 * H * KL, KL,
-                                                    one, zero, gp.s))
-                     : (lt_on && lt::gemm_n(gp.s, K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.o + (size_t) t0 * H * KL, KL,
-                                            true)) ||
-                           hgemm_f16_f32(gp, false, KL, ts * H, nk8, one, K, KR, gp.sP, ldS,
-                                         gp.o + (size_t) t0 * H * KL, KL);
+        } else if (!ok) {
+#if defined(MAYA_USE_HIP)
+            // RDNA2 (gfx1030) rocBLAS: NN values GEMM is ~2.5x slower than TN on Tensile.
+            // Transpose K[nkr][KL] -> VT[KL][ldVT] in gp.wband (~0.02 ms) and run fast TN GEMM (direct FP16 when o_f16).
+            if (gp.blas && k::prompt_f16_enabled(gp.dev) && (nk8 & 7) == 0 && (ldS & 7) == 0 && (KL & 1) == 0) {
+                const int ldVT = (nk8 >= 512 && (nk8 & 511) == 0) ? (nk8 + 64) : nk8;
+                if ((size_t) KL * (size_t) ldVT <= gp.wband_n) {
+                    k::rdna_transpose_k_to_v_f16(K, KR, nkr, nk8, KL, gp.wband, ldVT, gp.s);
+                    if (o_f16) {
+                        ok = cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, KL, ts * H, nk8, &one,
+                                          gp.wband, CUDA_R_16F, ldVT, gp.sP, CUDA_R_16F, ldS, &zero,
+                                          (uint16_t*) gp.o + (size_t) t0 * H * KL, CUDA_R_16F, KL,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+                    } else {
+                        ok = hgemm_f16_f32(gp, true, KL, ts * H, nk8, one, gp.wband, ldVT, gp.sP, ldS,
+                                           gp.o + (size_t) t0 * H * KL, KL);
+                    }
+                }
+            }
+            if (!ok && gp.blas && o_f16) {
+                ok = cublasGemmEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, KL, ts * H, nk8, &one,
+                                  K, CUDA_R_16F, KR, gp.sP, CUDA_R_16F, ldS, &zero,
+                                  (uint16_t*) gp.o + (size_t) t0 * H * KL, CUDA_R_16F, KL,
+                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+            }
+#endif
+            if (!ok)
+                ok = !gp.blas
+                         ? (o_f16 ? k::rdna_gemm_f16_nn_out16(K, KR, KL, nk8, gp.sP, ldS, ts * H,
+                                                              (uint16_t*) gp.o + (size_t) t0 * H * KL, KL, one, zero, gp.s)
+                                  : k::rdna_gemm_f16_nn(K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.o + (size_t) t0 * H * KL, KL,
+                                                        one, zero, gp.s))
+                         : (lt_on && lt::gemm_n(gp.s, K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.o + (size_t) t0 * H * KL, KL,
+                                                true)) ||
+                               hgemm_f16_f32(gp, false, KL, ts * H, nk8, one, K, KR, gp.sP, ldS,
+                                             gp.o + (size_t) t0 * H * KL, KL);
+        }
         part(gp, "attn: values GEMM", Tp);
         return ok;
     }
@@ -9880,7 +9911,15 @@ struct Model::Impl {
             (size_t) l.v_b.n * (size_t) l.v_b.k * (size_t) H <= gp.wband_n &&
             (l.ix ? (!fl_ix_check && !use_sparse_in_dense && p0 + T <= dense_max) : !fl_swa_check);
 #else
-            hip_attn_f16;
+            hip_attn_f16 ||
+            (attn_f16_env && T > W && !dump && !inject && !l.wrapped() && !l.ext && gp.blas != nullptr &&
+             k::prompt_f16_enabled(gp.dev) && (KL & 7) == 0 && (KR & 7) == 0 && (g.v_mla & 1) == 0 &&
+             ((H * g.v_mla) & 3) == 0 && g.v_mla <= g.k_mla &&
+             l.k_b.type != kBF16 && l.k_b.type != kF32 && l.k_b.type != kF16 &&
+             l.v_b.type != kBF16 && l.v_b.type != kF32 && l.v_b.type != kF16 &&
+             (size_t) l.k_b.n * (size_t) l.k_b.k * (size_t) H <= gp.wband_n &&
+             (size_t) l.v_b.n * (size_t) l.v_b.k * (size_t) H <= gp.wband_n &&
+             (l.ix ? (!fl_ix_check && !use_sparse_in_dense && p0 + T <= dense_max) : !fl_swa_check));
 #endif
         const bool attn_fp8_ok =
 #if !defined(MAYA_USE_HIP)

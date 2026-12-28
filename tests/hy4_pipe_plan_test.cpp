@@ -125,6 +125,36 @@ int main() {
         CHECK(bs3_s3.s0 >= 5 && bs3_s3.n0 == 512);
         CHECK(nL - bs3_s3.s1 <= 19 && bs3_s3.s1 - bs3_s3.s0 <= 19);
     }
+    // 4-GPU N-stage planner & asymmetric 4-GPU balanced split (3x 32 GB W6800 60 CU + 1x 16 GB RX 6950 XT 80 CU)
+    {
+        hy4::PipePlanN pn4 = hy4::pipe_plan_n({0, 0, 1, 1, 2, 2, 3, 3}, 4);
+        CHECK(pn4.ok && pn4.n_stages == 4 && pn4.sb[0] == 0 && pn4.sb[1] == 2 && pn4.sb[2] == 4 && pn4.sb[3] == 6 &&
+              pn4.sb[4] == 8);
+        CHECK(!hy4::pipe_plan_n({0, 1, 0, 2, 3}, 4).ok);
+        const int nL = 42, nExp = 512;
+        std::vector<double> dense_b(nL, 0.25), exp_b(nL, 0.0035), cost(nL, 1.0);
+        std::vector<bool> is_dense(nL, false);
+        is_dense[0] = true;
+        dense_b[0] = 0.45;
+        exp_b[0] = 0.0;
+        for (int il = 1; il < nL; ++il) {
+            if (il % 4 != 0) cost[(size_t) il] += 0.8;
+            if (il == 1 || il == 11 || il == 21 || il == 31) cost[(size_t) il] += 0.3;
+        }
+        // Hy4.1-Flash-Maya-L (100% experts fit in 112 GB): greedy puts 13/14/14/1 layers; balanced spreads across all 4 GPUs!
+        const double free4[4] = {26.0, 29.5, 29.5, 14.0};
+        const double stg4[4] = {0.0, 0.0, 0.0, 0.0};
+        const double spd4[4] = {1.0, 1.0, 1.0, 1.33};
+        const double smul4[4] = {1.0, 1.0, 1.0, 3.0};
+        const int gs4[3] = {13, 27, 41};
+        hy4::BalancedSplit4 bs4 = hy4::balanced_4gpu_pipe_split(
+            dense_b, exp_b, cost, is_dense, nExp, free4, stg4, spd4, smul4, /*head_gi=*/0, /*head_cost=*/1.0,
+            /*cap=*/1.0, gs4, /*greedy_res=*/41LL * 512);
+        CHECK(bs4.ok);
+        CHECK(bs4.n[0] == 512 && bs4.n[1] == 512 && bs4.n[2] == 512 && bs4.n[3] == 512);
+        const int l0 = bs4.s[0], l1 = bs4.s[1] - bs4.s[0], l2 = bs4.s[2] - bs4.s[1], l3 = nL - bs4.s[2];
+        CHECK(l0 <= 12 && l1 <= 12 && l2 <= 12 && l3 >= 6);
+    }
     std::puts("hy4_pipe_plan_test: ok");
     return 0;
 }

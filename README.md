@@ -3,14 +3,14 @@
 <h1 align="center">Project Maya — AMD RDNA2 (<code>gfx1030</code>) Fork</h1>
 
 <p align="center">
-  <b>Hy4-Flash optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Unraid / Linux hosts (with upstream <code>v1.2.8</code> GLM-5.3 &amp; server intact)</b><br>
-  Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.8</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
-  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.8.9</code> (also tagged <code>:1.2.8.9</code>, <code>:v1.2.8</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
+  <b>Hy4.1-Flash &amp; GLM-5.3 optimized for AMD RDNA2 (<code>gfx1030</code>) multi-GPU &amp; AVX2-only Linux hosts</b><br>
+  Based on upstream <a href="https://github.com/mw00/project-maya">Project Maya</a> <code>v1.2.45</code> · Branch: <code>feat/gfx1030-rdna2-opt</code><br>
+  Docker image: <code>kimdictor/project-maya-gfx1030:v1.2.45.1</code> (also tagged <code>:1.2.45.1</code>, <code>:v1.2.45</code>, <code>:latest</code>; fork revision tracked in <code>docker/VERSION.gfx1030</code>)
 </p>
 
 ---
 
-This fork builds on upstream **[Project Maya](https://github.com/mw00/project-maya)** (`v1.2.8`, created by Peasant Smith [@mw00](https://github.com/mw00) and co-maintained with [@needmorevram](https://github.com/needmorevram)) to add RDNA2 (`gfx1030`) GPU kernel, multi-GPU pipeline, memory-hierarchy, and AVX2 host optimizations for **Hy4-Flash (`Hy4-Flash-Maya-L` / `Maya-M` / `Maya-S`)** on **AMD Radeon RX 6950 XT 16 GB + 2× Radeon PRO W6800 32 GB** with NVMe SSDs and AVX2-only host CPUs (e.g. Haswell Xeon without AVX-512). Upstream `v1.2.8` **GLM-5.3** and `serve/server.py` code are kept unmodified in this release.
+This fork builds on upstream **[Project Maya](https://github.com/mw00/project-maya)** (`v1.2.45`, created by Peasant Smith [@mw00](https://github.com/mw00) and co-maintained with [@needmorevram](https://github.com/needmorevram)) to add RDNA2 (`gfx1030`) GPU kernel, multi-GPU N-stage pipeline, memory-hierarchy, and AVX2 host optimizations for **Hy4.1-Flash / Hy4-Flash** and **GLM-5.3-Flash** on multi-GPU RDNA2 rigs (2–4× `gfx1030`, e.g., Radeon PRO W6800 32 GB + RX 6950 XT 16 GB) with AVX2-only host CPUs.
 
 - **Deployment & Unraid guide**: [docs/DOCKER_GFX1030.md](docs/DOCKER_GFX1030.md)
 - **Full RDNA2 (`gfx1030`) benchmark archive (39 runs across 9 milestones)**: [rdna2_benchmark/README.md](rdna2_benchmark/README.md) (`Hy4-Flash-Maya-L IQ4_XS`: **868.7 tok/s** 64K PP, **820.8 tok/s** 64K Needle PP, **46.3 tok/s** Short TG, **96.77%** effective VRAM expert hit rate)
@@ -18,7 +18,12 @@ This fork builds on upstream **[Project Maya](https://github.com/mw00/project-ma
 
 ---
 
-## What Differs from Upstream `main` (`v1.2.8` → `v1.2.8.9`)
+## What Differs from Upstream `main` (`v1.2.45` → `v1.2.45.1`)
+
+- **Upstream `v1.2.45` Rebase + Hy4.1-Flash & DFly2.1 + 4-GPU N-Stage `HY4_PP` + GLM Carryover (`v1.2.45.1`)**:
+  - **Hy4.1-Flash & DFly2.1 Full Support**: Merges upstream `v1.2.45` (`Hy4.1-Flash`, `engram-scales.bf16`, `DFly2.1` drafter with mixed-GPU layer-split shadow KV, native `--parallel N`, `HY4_LEND`, 256K context, and `Q6_K` unsigned-weight decode + cooperative LDS staging) while preserving 100% of our GLM-5.3 and Hy4 RDNA2 (`gfx1030`) optimizations.
+  - **True N-Stage (`2/3/4`-GPU) `HY4_PP` (`HY4_PP_4STAGE=1`) + `balanced_4gpu_pipe_split`**: Generalizes prompt pipelining from 2 GPUs to 2–4 contiguous GPU stages with `S - 1` worker threads, `S + 1` ring slots, per-slot isolated `DFly2.1` shadow KV/snap uploads, `--parallel N` and vision-loaded compatibility, and optional `kXHost` non-P2P/slow-link hop staging. Adds CU-ratio and VRAM-ceiling-aware `balanced_4gpu_pipe_split` so asymmetric 4-GPU setups (e.g., 3× 32 GB + 1× 16 GB = 112 GB) hold 100% of `Hy4.1-Flash-Maya-L` experts in VRAM with balanced 4-stage execution.
+  - **GLM RDNA2 `Type_HH_HPA` Carryover to Hy4.1**: Replaces slow `Type_HS_HPA` / FP32 `cublasSgemm` paths across `gemm()` (`kF32`, `kBF16`, quantized), `mm_heads()`, `attn_prompt()` (direct FP16 scores into `attn_softmax_f16` + `hgemm_f16_f32` values), `attn_sparse()`, `ix_score_gemm()` (`ix_gemm=16` default on `gfx1030`), and `expert_fat()` down GEMMs, alongside `iq::dense_mmq`, slice-fused `iq::set_moe_mmq`, `HY4_EG_RAM=auto` (including `engram-scales.bf16`), and `MAYA_HY4_BAN_CJK=answer|all` (for both solo and `--parallel N`).
 
 - **RDNA2 (`gfx1030`) `sgemm_bf16` → `Type_HH_HPA`, Custom 0-Spill `hc_proj_bf16_kernel`, and `PREFILL_BLAS` Fix (`v1.2.8.9`)**:
   - Eliminates slow FP32 `hipblasSgemm` fallback across `kda_proj` (`Ly.f_b`, `Ly.g_b`), `dsa_proj` (`Ly.idx_q_b` via `B.qr16`), `route` (`Ly.router`), and `mtp_cache` (`Ly.idx_k`/`Ly.idx_gate`) by adding sliced `Type_HH_HPA` paths to both `sgemm_bf16` and `sgemm_bf16_x16`.

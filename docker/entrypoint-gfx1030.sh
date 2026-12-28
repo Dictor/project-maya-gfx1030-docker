@@ -63,6 +63,7 @@ export HY4_HOT_LEARN="${HY4_HOT_LEARN:-1}"
 export HY4_HOT_ONLINE="${HY4_HOT_ONLINE:-64}"
 export HY4_PP="${HY4_PP:-1}"
 export HY4_PP_3STAGE="${HY4_PP_3STAGE:-1}"
+export HY4_PP_4STAGE="${HY4_PP_4STAGE:-1}"
 export HY4_PROMPT_PIPE="${HY4_PROMPT_PIPE:-$HY4_PP}"
 export HY4_PIPE_BALANCE="${HY4_PIPE_BALANCE:-1}"
 
@@ -441,7 +442,7 @@ if family == "hy4":
                 arch, kind, _ = inspect_gguf(f)
                 if arch in ("hy_v4_flash", "clip", "hy_v4_flash_dfly") or kind in ("mtp", "mmproj", "drafter"):
                     reindex_reasons.append(f"added {f.name}")
-        scales_in_dir = sorted(p.name for p in model_dir.glob("*.engram-scales.bf16") if p.is_file())
+        scales_in_dir = sorted(p.name for p in model_dir.glob("*engram-scales*.bf16") if p.is_file())
         indexed_scales = ""
         for line in (pack_dir / "hy4.txt").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("engram_scales "):
@@ -500,10 +501,10 @@ if family == "hy4":
 
     hy4_kv = (os.environ.get("MAYA_HY4_KV") or kv_fmt or "").strip().lower()
     if hy4_kv:
-        if hy4_kv in ("auto", "f16", "q8"):
+        if hy4_kv in ("auto", "f16", "q8", "nvfp4", "rq4"):
             args += ["--kv", hy4_kv]
         else:
-            print(f"[maya-gfx1030] WARNING: ignoring unsupported MAYA_HY4_KV/MAYA_KV='{hy4_kv}' for Hy4-Flash (supported: auto, f16, q8).",
+            print(f"[maya-gfx1030] WARNING: ignoring unsupported MAYA_HY4_KV/MAYA_KV='{hy4_kv}' for Hy4-Flash (supported: auto, f16, q8, nvfp4, rq4).",
                   file=sys.stderr, flush=True)
 
     hy4_drafting = (os.environ.get("MAYA_HY4_DRAFTING") or os.environ.get("MAYA_HY4_DRAFT") or "auto").strip().lower()
@@ -525,7 +526,6 @@ if family == "hy4":
     for env_k, flag in (
         ("MAYA_HY4_CHUNK", "--chunk"),
         ("MAYA_HY4_PARALLEL", "--parallel"),
-        ("MAYA_HY4_KV_UNIFIED", "--kv-unified"),
         ("MAYA_HY4_CPU_THREADS", "--cpu-threads"),
         ("MAYA_HY4_VRAM_EXPERTS", "--vram-experts"),
         ("MAYA_HY4_SNAP_EVERY", "--snap-every"),
@@ -820,12 +820,12 @@ setup_persistent_cache "$CFG"
 
 if grep -q 'maya-hy4' "$CFG"; then
   echo "[maya-gfx1030] Starting Project Maya (Hy4-Flash, gfx1030) with config: $CFG"
-  echo "[maya-gfx1030] Hy4 Defaults: HY4_PROMPT_F16=$HY4_PROMPT_F16 HY4_ATTN_SUB=$HY4_ATTN_SUB HY4_MTP_Q4K=$HY4_MTP_Q4K HY4_EG_RAM=$HY4_EG_RAM HY4_EG_POPULATE=$HY4_EG_POPULATE HY4_PSTREAM=$HY4_PSTREAM HY4_LANE_RAM=$HY4_LANE_RAM HY4_FETCH=$HY4_FETCH HY4_CPU_SMT=$HY4_CPU_SMT HY4_LOAD_SEQ=$HY4_LOAD_SEQ HY4_STREAM_PIPE=$HY4_STREAM_PIPE HY4_EXPERT_MMQ=$HY4_EXPERT_MMQ HY4_DENSE_MMQ=$HY4_DENSE_MMQ HY4_ATTN_FDOT2=$HY4_ATTN_FDOT2 HY4_ATTN_FDOT2_DECODE=$HY4_ATTN_FDOT2_DECODE HY4_ATTN_64H=$HY4_ATTN_64H HY4_HOT=$HY4_HOT HY4_HOT_ONLINE=$HY4_HOT_ONLINE HY4_PP=$HY4_PP HY4_PP_3STAGE=$HY4_PP_3STAGE HY4_PIPE_BALANCE=$HY4_PIPE_BALANCE HY4_TP_LANE=${HY4_TP_LANE:-auto}"
+  echo "[maya-gfx1030] Hy4 Defaults: HY4_PROMPT_F16=$HY4_PROMPT_F16 HY4_ATTN_SUB=$HY4_ATTN_SUB HY4_MTP_Q4K=$HY4_MTP_Q4K HY4_EG_RAM=$HY4_EG_RAM HY4_EG_POPULATE=$HY4_EG_POPULATE HY4_PSTREAM=$HY4_PSTREAM HY4_LANE_RAM=$HY4_LANE_RAM HY4_FETCH=$HY4_FETCH HY4_CPU_SMT=$HY4_CPU_SMT HY4_LOAD_SEQ=$HY4_LOAD_SEQ HY4_STREAM_PIPE=$HY4_STREAM_PIPE HY4_EXPERT_MMQ=$HY4_EXPERT_MMQ HY4_DENSE_MMQ=$HY4_DENSE_MMQ HY4_ATTN_FDOT2=$HY4_ATTN_FDOT2 HY4_ATTN_FDOT2_DECODE=$HY4_ATTN_FDOT2_DECODE HY4_ATTN_64H=$HY4_ATTN_64H HY4_HOT=$HY4_HOT HY4_HOT_ONLINE=$HY4_HOT_ONLINE HY4_PP=$HY4_PP HY4_PP_3STAGE=$HY4_PP_3STAGE HY4_PP_4STAGE=$HY4_PP_4STAGE HY4_PIPE_BALANCE=$HY4_PIPE_BALANCE HY4_TP_LANE=${HY4_TP_LANE:-auto}"
   if [ -n "${HY4_DRAFT_FILE:-}" ] || [ -n "${HY4_HOT_FILE:-}" ]; then
     echo "[maya-gfx1030] Persistent cache: dir=$CACHE_DIR draft=${HY4_DRAFT_FILE:-default} hot=${HY4_HOT_FILE:-default}"
   fi
 else
-  echo "[maya-gfx1030] Starting Project Maya (GLM-5.3, v1.2.8, gfx1030) with config: $CFG"
+  echo "[maya-gfx1030] Starting Project Maya (GLM-5.3, v${IMG_VER:-1.2.45}, gfx1030) with config: $CFG"
   echo "[maya-gfx1030] GLM RDNA2 Defaults: MAYA_GLM_RESERVE_MB=$MAYA_GLM_RESERVE_MB MAYA_GLM_MV_RDNA=$MAYA_GLM_MV_RDNA MAYA_GLM_PREFILL_FDOT2=$MAYA_GLM_PREFILL_FDOT2 MAYA_GLM_PREFILL_HH=$MAYA_GLM_PREFILL_HH MAYA_PREFILL_FAST_DEQUANT=$MAYA_PREFILL_FAST_DEQUANT MAYA_GLM_P2P=$MAYA_GLM_P2P MAYA_HIP_EXPERTS_LEGACY=${MAYA_HIP_EXPERTS_LEGACY:-0}"
 fi
 

@@ -291,6 +291,8 @@ RUN --mount=type=cache,id=project-maya-gfx1030-ccache,target=/root/.cache/ccache
         hy4_plan_test \
         hy4_engram_ram_test \
         hy4_pipe_plan_test \
+        hy4_lend_test \
+        hy4_kv_quant_test \
         hy4_kernels_test \
         hy4_experts_test \
         -j "$jobs" > /tmp/build-hip.log 2>&1; then \
@@ -424,11 +426,11 @@ for p in zero_zmm_targets:
     host_lines.append(f"{p.name}: zmm={n}")
     assert n == 0, f"FAIL: {p} contains {n} AVX-512 zmm instructions (unsafe for Haswell Xeon)"
 
-allowed_avx512_objs = {"expert.cpp.o", "iq_avx512.cpp.o", "iq_avx512_one.cpp.o", "kq_avx512.cpp.o"}
+allowed_avx512_objs = {"expert.cpp.o", "iq_avx512.cpp.o", "iq_avx512_one.cpp.o", "kq_avx512.cpp.o", "iq1v_rows.cpp.o"}
 symbol_scoped_cpu_objs = {
     "exl3_cpu.cpp.o": r"avx512|512|vnni|bfly",
     "iq2v_rows.cpp.o": r"avx512|512|vnni|prepz|rowsz|prepzs|rowszs",
-    "iq3v_rows.cpp.o": r"avx512|512|vnni|lookup4|Z3|prepz3|fold|rows3z|rows4z|rowsqz",
+    "iq3v_rows.cpp.o": r"avx512|512|vnni|lookup4|Z3|prepz3|fold|rows3z|rows3sz|rows4z|rowsqz",
 }
 cpu_objs = sorted(pathlib.Path("/build-hip/CMakeFiles/maya_kernels_cpu.dir").rglob("*.o"))
 assert cpu_objs, "No object files found under maya_kernels_cpu.dir"
@@ -471,6 +473,10 @@ for obj in hy4_objs:
         bad = check_symbol_scoped_zmm(obj, r"avx512|512|mx_avx512")
         assert not bad, "FAIL: unguarded zmm in maya-hy4/ds4_gguf_cpu.cpp.o:\n" + "\n".join(bad)
         host_lines.append(f"maya-hy4/{obj.name}: symbol-scoped AVX-512 only (ok)")
+    elif obj.name == "hy4_tp.cpp.o":
+        bad = check_symbol_scoped_zmm(obj, r"avx512|512")
+        assert not bad, "FAIL: unguarded zmm in maya-hy4/hy4_tp.cpp.o:\n" + "\n".join(bad)
+        host_lines.append(f"maya-hy4/{obj.name}: symbol-scoped AVX-512 only (ok)")
     else:
         n = count_zmm(obj)
         host_lines.append(f"maya-hy4/{obj.name}: zmm={n}")
@@ -492,11 +498,13 @@ for test_name, test_args in (
     ("hy4_plan_test", []),
     ("hy4_engram_ram_test", []),
     ("hy4_pipe_plan_test", []),
+    ("hy4_lend_test", []),
+    ("hy4_kv_quant_test", []),
     ("hy4_experts_test", ["--cpu-q4x"]),
 ):
     tp = pathlib.Path("/build-hip") / test_name
     nz = count_zmm(tp)
-    if test_name in ("hy4_plan_test", "hy4_engram_ram_test", "hy4_pipe_plan_test"):
+    if test_name in ("hy4_plan_test", "hy4_engram_ram_test", "hy4_pipe_plan_test", "hy4_lend_test", "hy4_kv_quant_test"):
         assert nz == 0, f"FAIL: {test_name} contains {nz} zmm instructions"
     subprocess.run([str(tp), *test_args], check=True)
     host_lines.append(f"{test_name} {' '.join(test_args)}: zmm={nz}, passed (ok)")
@@ -666,6 +674,8 @@ for t in (
     "hy4_plan_test",
     "hy4_engram_ram_test",
     "hy4_pipe_plan_test",
+    "hy4_lend_test",
+    "hy4_kv_quant_test",
     "hy4_kernels_test",
     "hy4_experts_test",
 ):
@@ -855,6 +865,8 @@ RUN set -euo pipefail; \
     /opt/maya/tests/hy4_plan_test; \
     /opt/maya/tests/hy4_engram_ram_test; \
     /opt/maya/tests/hy4_pipe_plan_test; \
+    /opt/maya/tests/hy4_lend_test; \
+    /opt/maya/tests/hy4_kv_quant_test; \
     /opt/maya/tests/hy4_experts_test --cpu-q4x; \
     cd /opt/maya && /opt/maya/.venv/bin/python -c 'import sys; sys.path.insert(0, "tools"); import _paths; _paths.add_gguf_py(); import gguf'; \
     test -s /opt/maya/data/expert-profile-glm.bin

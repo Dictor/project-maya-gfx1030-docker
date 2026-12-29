@@ -18581,7 +18581,8 @@ struct Model::Impl {
             if (ths[s].joinable()) ths[s].join();
     }
     // (HY4_PP) Model::forward's chunks of n tokens, as its loop makes them: the last the last min(n, Tc) tokens, the
-    // ones before it Tc each - the one before the last maybe short (n = 4097: 1 then 4096)
+    // ones before it Tc each.  If the penultimate chunk would be <= W (token window size, e.g. n = k*Tc + 8), borrow
+    // from the last chunk so every chunk is > W (preferring >= 64) and <= Tc, keeping HY4_PP active for all lengths.
     static void pp_chunks(int n, int Tc, std::vector<int>& cT) {
         cT.clear();
         const int last = std::min(n, Tc), head = n - last;
@@ -18589,6 +18590,18 @@ struct Model::Impl {
             const int T = done < head ? std::min(Tc, head - done) : last;
             cT.push_back(T);
             done += T;
+        }
+        if (cT.size() >= 2) {
+            int& pen = cT[cT.size() - 2];
+            int& fin = cT.back();
+            if (pen <= W && fin > W) {
+                const int min_c = std::min(Tc / 2, std::max(64, W + 1));
+                const int shift = std::min(min_c - pen, fin - (W + 1));
+                if (shift > 0) {
+                    pen += shift;
+                    fin -= shift;
+                }
+            }
         }
     }
     // (HY4_PP: a reason a forward takes the serial loop - on stderr once a process; false)
@@ -18600,10 +18613,11 @@ struct Model::Impl {
         return false;
     }
     // (HY4_PP) this forward pipelined: the load's gates (pp.on) and the forward's own - two chunks or more, every one a
-    // prompt chunk (more than W rows), no picture, no KV spill, and nothing a stage's timing may move: the prompt
-    // route's rates known, the CPU lane's 4-bit copies settled.
+    // prompt chunk (more than W rows), no KV spill, and nothing a stage's timing may move: the prompt route's rates
+    // known, the CPU lane's 4-bit copies settled.  Images are supported because stage0's win_begin() injects image_rows()
+    // into h_x per chunk under ev_s0_in synchronization before H2D copy.
     int pp_check(int n, const char** why) const {
-        if (!pp.on || n <= Tc || !imgs.empty() || spill()) return -2;
+        if (!pp.on || n <= Tc || spill()) return -2;
         std::vector<int> cT;
         pp_chunks(n, Tc, cT);
         for (int T : cT)

@@ -2635,7 +2635,7 @@ __global__ void __launch_bounds__(32 * HB) attn_fdot2_kernel(
         const int nt = min(kTile, k1 - kt);
         __syncthreads();
         if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
             rows[threadIdx.x] = ring > 0 ? p % ring : p;
         }
         __syncthreads();
@@ -2789,7 +2789,7 @@ __global__ void __launch_bounds__(512, 2) attn_fdot2_64h_kernel(
         const int nt = min(kTile64, n - kt);
         __syncthreads();
         if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
             rows[threadIdx.x] = ring > 0 ? p % ring : p;
         }
         __syncthreads();

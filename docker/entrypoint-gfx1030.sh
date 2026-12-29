@@ -78,6 +78,7 @@ export HY4_PP_3STAGE="${HY4_PP_3STAGE:-1}"
 export HY4_PP_4STAGE="${HY4_PP_4STAGE:-1}"
 export HY4_PROMPT_PIPE="${HY4_PROMPT_PIPE:-$HY4_PP}"
 export HY4_PIPE_BALANCE="${HY4_PIPE_BALANCE:-1}"
+export MAYA_HY4_REPLY_REUSE="${MAYA_HY4_REPLY_REUSE:-1}"
 
 # When explicitly requesting TP > 1 (e.g. MAYA_HY4_TP=2 on 2x W6800 + 6950 XT Head/MTP),
 # enable CPU lane for off-VRAM experts by default unless HY4_TP_LANE=0 was explicitly set.

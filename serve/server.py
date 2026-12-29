@@ -5858,7 +5858,7 @@ class Service:
             return
         seq = list(ids) + list(produced)
         kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
-        self._written = [(len(ids), seq)] + kept[:3]
+        self._written = [(len(ids), seq)] + kept[:15]
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its

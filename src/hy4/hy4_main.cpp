@@ -2118,8 +2118,8 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
     const bool abl_default = m.ablating();
     if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
     std::printf("INFO parallel=%d\n", N);
-    if (std::getenv("MAYA_HY4_SLOT_KEEP"))   // (Slots::start is not run for N>1: the kept conversations are off)
-        std::printf("NOTE MAYA_HY4_SLOT_KEEP: off with --parallel N (each conversation holds its own state)\n");
+    Slots slots(m);
+    slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: per-slot parking across --parallel N conversations)
     std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), N);
     std::fflush(stdout);
     std::fprintf(stderr, "maya hy4 serve --parallel %d: GEN <max_new> [keys incl rid=N] <ids>; STOP <rid>; WRAP; QUIT\n", N);
@@ -2131,10 +2131,12 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         ConvState cs;
         bool busy = false, begun = false;   // begun: begin_decode() already called this request
         int rid = 0;
+        uint64_t last_used = 0;             // LRU clock for prefix-preserving slot eviction
         std::vector<float> lg;
         bool lg_pin = false;
         void init_lg(hy4::Model& m) { lg.assign((size_t) m.vocab(), 0.0f); lg_pin = hy4::Model::pin(lg.data(), lg.size() * sizeof(float)); }
     };
+    uint64_t slot_clock = 0;
     std::vector<RunSlot> S((size_t) N);
     for (auto& s : S) s.init_lg(m);
     const bool batch_on = !(std::getenv("HY4_BATCH_DECODE") && std::atoi(std::getenv("HY4_BATCH_DECODE")) == 0);
@@ -2183,7 +2185,6 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
         m.idle();
     };
-    Slots slots(m);   // (N>1) prefix KEEP off: never start()ed, so slots.on == false (no cross-slot put/take)
     std::deque<Pending> waiting;
     Lines& in = *new Lines;
     in.start();
@@ -2207,8 +2208,24 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         done_cancel(n_ids);
         t_rid = -1;
     };
-    // Slots prefix KEEP is off for N>1 (decision): each slot keeps its own conversation in its ConvState.
-    (void) pack;
+    auto slot_lcp = [&](const RunSlot& rs, const Pending& p) -> size_t {
+        const std::vector<int>& st = rs.cs.state;
+        if (st.empty() || p.r.ids.size() < 2) return 0;
+        const bool want_abl = m.ablate_loaded() && (p.r.ablate >= 0 ? p.r.ablate != 0 : abl_default);
+        if (m.ablate_loaded() && want_abl != rs.cs.ablated) return 0;
+        size_t c = 0;
+        const size_t lim = std::min(st.size(), p.r.ids.size() - 1);
+        while (c < lim && st[c] == p.r.ids[c]) ++c;
+        for (const Held& q : rs.cs.held)
+            if (q.start < (long long) c && std::none_of(p.pics.begin(), p.pics.end(), [&](const Pic& x) {
+                    return x.start == q.start && x.hash == q.hash; }))
+                c = (size_t) q.start;
+        for (const Pic& x : p.pics)
+            if (x.start < (long long) c && std::none_of(rs.cs.held.begin(), rs.cs.held.end(), [&](const Held& q) {
+                    return x.start == q.start && x.hash == q.hash; }))
+                c = (size_t) x.start;
+        return c;
+    };
     while (!quit) {
         // drain input (non-blocking): QUIT / GEN / GENI -> waiting ; STOP <rid> handled by Lines.
         for (;;) {
@@ -2249,17 +2266,45 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             in.stop_all.store(false);
             in.wrap.store(false);
         }
-        // admit as many waiting requests as there are free slots
+        // admit as many waiting requests as there are free slots, preserving KV prefix cache via LCP best-match
         while (!waiting.empty()) {
+            Pending& p = waiting.front();
             size_t pick = S.size();
-            for (size_t i = 0; i < S.size(); ++i) if (!S[i].busy) { pick = i; break; }
+            size_t best_lcp = 0;
+            for (size_t i = 0; i < S.size(); ++i) {
+                if (S[i].busy) continue;
+                const size_t c = slot_lcp(S[i], p);
+                if (c > best_lcp || (c > 0 && c == best_lcp && S[i].last_used > S[pick].last_used)) {
+                    best_lcp = c;
+                    pick = i;
+                }
+            }
+            if (pick == S.size()) {
+                // No idle slot shares a prefix: prefer unclaimed > empty > short burst (<min_tokens) > LRU
+                int best_rank = 100;
+                uint64_t best_used = UINT64_MAX;
+                for (size_t i = 0; i < S.size(); ++i) {
+                    if (S[i].busy) continue;
+                    bool wanted_later = false;
+                    for (size_t w = 1; w < waiting.size(); ++w) {
+                        if (slot_lcp(S[i], waiting[w]) > 0) { wanted_later = true; break; }
+                    }
+                    const int base_rank = S[i].cs.state.empty() ? 0
+                                        : (S[i].cs.state.size() < slots.min_tokens ? 1 : 2);
+                    const int rank = base_rank + (wanted_later ? 10 : 0);
+                    if (rank < best_rank || (rank == best_rank && S[i].last_used < best_used)) {
+                        best_rank = rank;
+                        best_used = S[i].last_used;
+                        pick = i;
+                    }
+                }
+            }
             if (pick == S.size()) break;
             RunSlot& s = S[pick];
-            Pending& p = waiting.front();
             s.cs.r = p.r; s.cs.pics = std::move(p.pics); s.cs.err.clear();
             s.cs.extra = Extra{}; s.cs.confs.clear();    // once per admitted request (same as N=1 serve)
             s.rid = p.r.rid; s.begun = false; s.busy = true;
-            s.cs.state.clear(); s.cs.held.clear(); s.cs.dirty = false;
+            s.last_used = ++slot_clock;
             waiting.pop_front();
             (void) m.late_check(false);   // (#1026) what this request's start allocates, against the reserve (as serve())
         }
@@ -2365,6 +2410,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                     finish_slot_tail(s, "");
                     m.sync_all();
                     s.busy = false;
+                    s.last_used = ++slot_clock;
                     in.forget(s.rid);
                     continue;
                 }
@@ -2414,6 +2460,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                         }
                         cs.extra.seen(0, 0, n_draft);
                         cs.state.push_back(cs.tok);
+                        cs.dirty = true;
                         if (all_greedy) {
                             const int t = m.row_top(b);
                             cs.tok = t >= 0 ? t : 0;
@@ -2456,6 +2503,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             if (dr != DR_MORE) {
                 m.sync_all();
                 s.busy = false;
+                s.last_used = ++slot_clock;
                 in.forget(s.rid);
             }
         }
@@ -2469,6 +2517,15 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
     }
     t_rid = -1;
+    if (slots.on) {
+        for (size_t i = 0; i < S.size(); ++i) {
+            if (!S[i].cs.state.empty() && S[i].cs.dirty) {
+                m.sync_all();
+                m.seq_bind((int) i);
+                slots.put(S[i].cs.state, S[i].cs.held, S[i].cs.dirty, " at exit");
+            }
+        }
+    }
     if (lg_batch_pin) hy4::Model::unpin(lg_batch.data());
     for (auto& s : S) if (s.lg_pin) hy4::Model::unpin(s.lg.data());
     return 0;

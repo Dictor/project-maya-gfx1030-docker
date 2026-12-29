@@ -1250,13 +1250,10 @@ struct Slots {
         note(nb);
     }
 
-    // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
-    // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
-    // lost: a load that failed and left the caches empty)
-    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
-                std::vector<int>& state, std::vector<Held>& held, bool& dirty, bool& lost) {
-        lost = false;
-        if (!on || ids.size() < 2) return 0;
+    // find the kept slot continuing `ids` furthest past `floor` (returns list.size() if none)
+    size_t find_best(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
+                     size_t* out_len = nullptr) const {
+        if (!on || ids.size() < 2) return list.size();
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
         size_t best = list.size(), len = floor;
         for (size_t i = 0; i < list.size(); ++i) {
@@ -1280,6 +1277,21 @@ struct Slots {
             best = i;
             len = c;
         }
+        if (out_len) *out_len = len;
+        return best;
+    }
+    bool has_better(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor) const {
+        return find_best(ids, want, want_abl, floor) != list.size();
+    }
+
+    // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
+    // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
+    // lost: a load that failed and left the caches empty)
+    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
+                std::vector<int>& state, std::vector<Held>& held, bool& dirty, bool& lost) {
+        lost = false;
+        size_t len = floor;
+        const size_t best = find_best(ids, want, want_abl, floor, &len);
         if (best == list.size()) return 0;
         Slot& s = list[best];
         const double t0 = now();
@@ -1539,8 +1551,22 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
         }
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
-        //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && (abl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
+        //  restore point - is taken back: only its new tokens are read.  When the same conversation simply strips the
+        //  previous turn's thinking/reply tail within the live ring window and no parked slot beats `from`, skip the
+        //  expensive GPU->RAM slot_save dump so agent turns stay sub-second.)
+        std::vector<Held> want_pics;
+        if (slots.on) {
+            want_pics.reserve(pics.size());
+            for (const Pic& x : pics) want_pics.push_back({x.start, x.hash});
+        }
+        static const bool skip_rewind_put = Slots::env_num("MAYA_HY4_SLOT_REWIND_SKIP", 1) != 0;
+        const bool exact_cont = !abl_changed && !state.empty() && from == state.size() && state.size() < r.ids.size();
+        const size_t rewind_lim = (size_t) std::max<int64_t>(4096, m.ring_rows());
+        const bool same_conv_rewind =
+            skip_rewind_put && !exact_cont && !abl_changed && !state.empty() && from >= slots.min_tokens &&
+            from * 2 >= state.size() && from < state.size() && (state.size() - from) <= rewind_lim &&
+            m.resumable((int64_t) from) && !slots.has_better(r.ids, want_pics, want_abl, from);
+        const bool slot_switch = slots.on && (abl_changed || (!exact_cont && !same_conv_rewind));
         if (slot_switch) slots.put(state, held, dirty);
         m.set_ablate(want_abl);
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
@@ -1555,10 +1581,8 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             }
         }
         if (slot_switch) {
-            std::vector<Held> want;
-            for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
-            const size_t back = slots.take(r.ids, want, want_abl, from, state, held, dirty, lost);
+            const size_t back = slots.take(r.ids, want_pics, want_abl, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
         }

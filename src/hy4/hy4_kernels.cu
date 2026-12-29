@@ -2577,6 +2577,9 @@ __device__ __forceinline__ uint32_t hy4_pack_h2_rn(float a, float b) {
     const hy4_fdot2_h2 v = {(_Float16) a, (_Float16) b};
     return __builtin_bit_cast(uint32_t, v);
 }
+__device__ __forceinline__ uint32_t hy4_pack_h2_fast(float a, float b) {
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
+}
 #else
 __device__ __forceinline__ float hy4_fdot2(uint32_t a, uint32_t b, float c) {
     const float a0 = __half2float(__ushort_as_half((uint16_t) (a & 0xffffu)));
@@ -2588,6 +2591,9 @@ __device__ __forceinline__ float hy4_fdot2(uint32_t a, uint32_t b, float c) {
 __device__ __forceinline__ uint32_t hy4_pack_h2_rn(float a, float b) {
     return (uint32_t) __half_as_ushort(__float2half_rn(a)) |
            ((uint32_t) __half_as_ushort(__float2half_rn(b)) << 16);
+}
+__device__ __forceinline__ uint32_t hy4_pack_h2_fast(float a, float b) {
+    return hy4_pack_h2_rn(a, b);
 }
 #endif
 
@@ -2907,6 +2913,156 @@ __global__ void __launch_bounds__(512, 2) attn_fdot2_64h_kernel(
         }
     }
 }
+// 32-head direct-output RDNA 2 MLA attention: 512 threads (16 warps, 2 heads/warp) per block.
+// Halving heads/warp vs 64h cuts VGPRs from 155 down to ~76 (2x WGP occupancy on gfx1030), keeps
+// m/l/q_scale in registers, uses 1-cycle hardware exp2f (v_exp_f32), maps 16 warps 1:1 to 16 KV rows
+// with 2 barriers (no sc[] LDS or div-by-40), and packs Q8->FP16 with single-instruction v_cvt_pkrtz_f16_f32.
+template <bool Q8>
+__global__ void __launch_bounds__(512, 2) attn_fdot2_32h_kernel(
+        const float* __restrict__ q, int H, const void* __restrict__ cache_v, int ring,
+        const int* __restrict__ keys, int ldk, const int* __restrict__ lo, const int* __restrict__ nk,
+        float scale, const float* __restrict__ sinks, float* __restrict__ out, int rb) {
+    constexpr float kLog2E = 1.4426950408889634f;
+    __shared__ __align__(16) uint32_t tile[kTile64][kRowW];
+    __shared__ int rows[kTile64];
+    const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = nk[t];
+    uint32_t qh2[2][9];
+    float acc[2][16];
+    float m[2], l[2], q_sc[2];
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int h = blockIdx.x * 32 + w * 2 + hh;
+        q_sc[hh] = scale * kLog2E;
+        m[hh] = -INFINITY;
+        l[hh] = 0.0f;
+        if (h < H) {
+            const float* qh = q + ((size_t) t * H + h) * (2 * kRowW);
+            float ra[9], rb_q[9], mx = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                const float2 v = *(const float2*) (qh + 2 * (lane + 32 * i));
+                ra[i] = v.x;
+                rb_q[i] = v.y;
+                mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+            }
+            mx = warp_max(mx);
+            int ex = 0;
+            if (mx > 0.0f && isfinite(mx)) {
+                frexpf(mx, &ex);
+                ex = max(-60, min(60, 14 - ex));
+            }
+            const float f = ldexpf(1.0f, ex);
+            q_sc[hh] = scale * ldexpf(1.0f, -ex) * kLog2E;
+            m[hh] = sinks ? (sinks[h] * kLog2E) : -INFINITY;
+            l[hh] = sinks ? 1.0f : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 9; ++i) qh2[hh][i] = hy4_pack_h2_rn(ra[i] * f, rb_q[i] * f);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) acc[hh][i] = 0.0f;
+    }
+    for (int kt = 0; kt < n; kt += kTile64) {
+        const int nt = min(kTile64, n - kt);
+        __syncthreads();
+        if ((int) threadIdx.x < nt) {
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
+            rows[threadIdx.x] = ring > 0 ? p % ring : p;
+        }
+        __syncthreads();
+        if (w < nt) {
+            if (Q8) {
+                const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[w] * rb;
+                const uint4 u = *(const uint4*) (rp + 16 * lane);
+                const unsigned wd[4] = {u.x, u.y, u.z, u.w};
+                const float d = __half2float(*(const __half*) (rp + 512 + 2 * (lane >> 1)));
+#pragma unroll
+                for (int qd = 0; qd < 4; ++qd) {
+                    const float a0 = (float) (signed char) (wd[qd] & 0xffu);
+                    const float a1 = (float) (signed char) ((wd[qd] >> 8) & 0xffu);
+                    const float a2 = (float) (signed char) ((wd[qd] >> 16) & 0xffu);
+                    const float a3 = (float) (signed char) (wd[qd] >> 24);
+                    tile[w][8 * lane + 2 * qd] = hy4_pack_h2_fast(d * a0, d * a1);
+                    tile[w][8 * lane + 2 * qd + 1] = hy4_pack_h2_fast(d * a2, d * a3);
+                }
+                if (lane < 8) {
+                    ((uint4*) tile[w])[64 + lane] = *(const uint4*) (rp + 544 + 16 * lane);
+                }
+            } else {
+                const uint4* src = (const uint4*) cache_v + (size_t) rows[w] * 72;
+                ((uint4*) tile[w])[lane] = src[lane];
+                ((uint4*) tile[w])[32 + lane] = src[32 + lane];
+                if (lane < 8) ((uint4*) tile[w])[64 + lane] = src[64 + lane];
+            }
+        }
+        __syncthreads();
+        for (int j = 0; j < nt; j += 2) {
+            const bool has1 = (j + 1) < nt;
+            float s0_0 = 0.0f, s0_1 = 0.0f, s1_0 = 0.0f, s1_1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                const uint32_t kv0 = tile[j][lane + 32 * i];
+                const uint32_t kv1 = has1 ? tile[j + 1][lane + 32 * i] : 0u;
+                s0_0 = hy4_fdot2(qh2[0][i], kv0, s0_0);
+                s0_1 = hy4_fdot2(qh2[1][i], kv0, s0_1);
+                if (has1) {
+                    s1_0 = hy4_fdot2(qh2[0][i], kv1, s1_0);
+                    s1_1 = hy4_fdot2(qh2[1][i], kv1, s1_1);
+                }
+            }
+            const float sv0[2] = {warp_sum(s0_0) * q_sc[0], warp_sum(s0_1) * q_sc[1]};
+            const float sv1[2] = {has1 ? warp_sum(s1_0) * q_sc[0] : -INFINITY,
+                                  has1 ? warp_sum(s1_1) * q_sc[1] : -INFINITY};
+            uint32_t p01[2] = {0u, 0u};
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int h = blockIdx.x * 32 + w * 2 + hh;
+                if (h >= H) continue;
+                const float mn = fmaxf(m[hh], fmaxf(sv0[hh], sv1[hh]));
+                if (mn != m[hh]) {
+                    const float corr = (m[hh] > -INFINITY) ? exp2f(m[hh] - mn) : 0.0f;
+                    l[hh] *= corr;
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) acc[hh][i] *= corr;
+                    m[hh] = mn;
+                }
+                const float p0 = exp2f(sv0[hh] - mn);
+                const float p1 = has1 ? exp2f(sv1[hh] - mn) : 0.0f;
+                l[hh] += p0 + p1;
+                p01[hh] = hy4_pack_h2_fast(p0, p1);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t va = tile[j][lane + 32 * i];
+                const uint32_t vb = has1 ? tile[j + 1][lane + 32 * i] : 0u;
+#if defined(MAYA_USE_HIP)
+                const uint32_t v0 = __builtin_amdgcn_perm(vb, va, 0x05040100u);
+                const uint32_t v1 = __builtin_amdgcn_perm(vb, va, 0x07060302u);
+#else
+                const uint32_t v0 = __byte_perm(va, vb, 0x5410u);
+                const uint32_t v1 = __byte_perm(va, vb, 0x7632u);
+#endif
+                acc[0][2 * i]     = hy4_fdot2(p01[0], v0, acc[0][2 * i]);
+                acc[0][2 * i + 1] = hy4_fdot2(p01[0], v1, acc[0][2 * i + 1]);
+                acc[1][2 * i]     = hy4_fdot2(p01[1], v0, acc[1][2 * i]);
+                acc[1][2 * i + 1] = hy4_fdot2(p01[1], v1, acc[1][2 * i + 1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int h = blockIdx.x * 32 + w * 2 + hh;
+        if (h >= H) continue;
+        const float inv = l[hh] > 0.0f ? 1.0f / l[hh] : 0.0f;
+        float* o = out + ((size_t) t * H + h) * 512;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            o[2 * (lane + 32 * i)] = acc[hh][2 * i] * inv;
+            o[2 * (lane + 32 * i) + 1] = acc[hh][2 * i + 1] * inv;
+        }
+    }
+}
+
 // 4-bit: FMT = 0 F16 / 1 Q8 / 2 NVFP4 / 3 RQ4.  FMT 0/1 stay the original code path.
 template <int FMT, int HB = 8, bool BATCH = false, typename B = NoBatch>
 __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
@@ -8086,10 +8242,20 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
     // (8 heads a block - NVIDIA, or HY4_ATTN_HB=8 on AMD: attn2_kernel, attn_kernel's sums in fewer loads; HY4_ATTN_OLD:
     //  attn_kernel, as before.  16 / 32 - AMD: attn_kernel or attn_fdot2_kernel over that many heads.)
     static const bool old = std::getenv("HY4_ATTN_OLD") != nullptr;
-    if (!multi_cache && fmt <= 1 && q8o.q == nullptr && T >= 64 && attn_fdot2_64h_on()) {
-        const dim3 grid64((unsigned) ((H + 63) / 64), (unsigned) T);
-        if (fmt == 1) attn_fdot2_64h_kernel<true><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, rb);
-        else attn_fdot2_64h_kernel<false><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, 0);
+    if (!multi_cache && fmt <= 1 && q8o.q == nullptr && T >= 32 && attn_fdot2_64h_on()) {
+        static const int fdot2_mode = [] {
+            const char* e = std::getenv("HY4_ATTN_64H");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        if (fdot2_mode == 2) {
+            const dim3 grid64((unsigned) ((H + 63) / 64), (unsigned) T);
+            if (fmt == 1) attn_fdot2_64h_kernel<true><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, rb);
+            else attn_fdot2_64h_kernel<false><<<grid64, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, 0);
+        } else {
+            const dim3 grid32((unsigned) ((H + 31) / 32), (unsigned) T);
+            if (fmt == 1) attn_fdot2_32h_kernel<true><<<grid32, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, rb);
+            else attn_fdot2_32h_kernel<false><<<grid32, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, sinks, out, 0);
+        }
         check("attention");
         return;
     }

@@ -9013,10 +9013,32 @@ struct Model::Impl {
             const uint16_t* wh = wc_get(gp, M.type, M.w, M.ld, M.k, M.n * H);
             if (wh == nullptr && !iq::f16_rows(M.type, M.w, M.k, M.n * H, gp.wband, M.k, gp.s)) return false;
             if (wh == nullptr) wh = gp.wband;
-            const uint16_t* xh_ptr = in_f16 ? (const uint16_t*) x : gp.xh16;
-            if (!in_f16) k::to_f16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
+#if defined(MAYA_USE_HIP)
+            // RDNA2 (gfx1030) rocBLAS: when per-token head stride ldt is a 512-multiple (e.g. v_b: 64*512 = 32768 =
+            // 64 KB), strided-batched B reads suffer severe L1/L2 cache-set thrashing (~3.5x slower than k_b).
+            // Pack x into contiguous [H][T][M.k + 64] in gp.xh16 (fusing F32->F16 when !in_f16) to break set aliasing.
+            const int hip_k_pad = M.k + 64;
+            const bool hip_pack_x = k::prompt_f16_enabled(gp.dev) && M.k >= 512 && (M.k & 7) == 0 && (ldt & 511) == 0 &&
+                                    (ldh & 7) == 0 && (const void*) y != (const void*) gp.xh16 &&
+                                    (size_t) H * (size_t) T * (size_t) hip_k_pad <= gp.xh16_n;
+#else
+            const int hip_k_pad = M.k;
+            const bool hip_pack_x = false;
+#endif
+            const uint16_t* xh_ptr = nullptr;
+            int ldx_b = (int) ldt;
+            long long stride_x = (long long) ldh;
+            if (hip_pack_x) {
+                k::pack_heads_f16(x, in_f16, ldt, ldh, T, H, M.k, gp.xh16, hip_k_pad, gp.s);
+                xh_ptr = gp.xh16;
+                ldx_b = hip_k_pad;
+                stride_x = (long long) ((size_t) T * (size_t) hip_k_pad);
+            } else {
+                xh_ptr = in_f16 ? (const uint16_t*) x : gp.xh16;
+                if (!in_f16) k::to_f16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
+            }
             const float one = 1.0f, zero = 0.0f;
-            if (lt_on) {   // (AMD: a head a product - false at the first head: the BLAS's batched GEMM for them all)
+            if (lt_on && !hip_pack_x) {   // (AMD: a head a product - false at the first head: the BLAS's batched GEMM for them all)
                 int h = 0;
                 while (h < H && lt::gemm(gp.s, wh + (size_t) h * per, M.n, M.k, xh_ptr + (size_t) h * ldh, (int) ldt,
                                          T, y + (size_t) h * ldyh, (int) ldyt))
@@ -9058,15 +9080,15 @@ struct Model::Impl {
             if (k::prompt_f16_enabled(gp.dev)) {
                 if (out_f16) {
                     if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one, wh,
-                                                   CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, (int) ldt,
-                                                   (long long) ldh, &zero, (uint16_t*) y, CUDA_R_16F, (int) ldyt,
+                                                   CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, ldx_b,
+                                                   stride_x, &zero, (uint16_t*) y, CUDA_R_16F, (int) ldyt,
                                                    (long long) ldyh, H, CUBLAS_COMPUTE_32F,
                                                    CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS)
                         return true;
                 } else if (ldyt <= (size_t) (INT_MAX / 2) && ldyh <= (size_t) (INT_MAX / 2)) {
                     if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one, wh,
-                                                   CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, (int) ldt,
-                                                   (long long) ldh, &zero, (uint16_t*) y, CUDA_R_16F, (int) (2 * ldyt),
+                                                   CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, ldx_b,
+                                                   stride_x, &zero, (uint16_t*) y, CUDA_R_16F, (int) (2 * ldyt),
                                                    (long long) (2 * ldyh), H, CUBLAS_COMPUTE_32F,
                                                    CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
                         k::widen_heads_f16(y, M.n, ldyt, ldyh, T, H, gp.s);
@@ -9076,8 +9098,8 @@ struct Model::Impl {
             }
 #endif
             return cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one, wh,
-                                              CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, (int) ldt,
-                                              (long long) ldh, &zero, y, CUDA_R_32F, (int) ldyt, (long long) ldyh, H,
+                                              CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, ldx_b,
+                                              stride_x, &zero, y, CUDA_R_32F, (int) ldyt, (long long) ldyh, H,
                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
         }
         if (!pre) k::q8_heads(x, ldt, ldh, T, H, M.k, gp.xq, gp.xd, gp.s);
@@ -10206,6 +10228,18 @@ struct Model::Impl {
                                      gp.ws, gp.o + (size_t) a * H * KL, s, (int) kv_fmt);
                 wm_a = wm_b = 0;
             };
+            // (AMD RDNA 2: batch consecutive sub-batches into one direct-output attn_fdot2_32h launch so all 60+ CUs
+            //  stay saturated instead of 64-token tail-heavy launches; gp.keys[0..T) keeps every token's picks)
+            const bool f2_on = !wm_on && T >= 32 && (int) kv_fmt <= 1 && k::attn_fdot2_64h_on();
+            int f2_a = 0, f2_b = 0;
+            auto flush_fdot2 = [&] {
+                if (f2_b > f2_a) {
+                    k::attention(gp.qcat + (size_t) f2_a * H * KR, f2_b - f2_a, H, KL, R, l.kv, 0,
+                                 gp.keys + (size_t) f2_a * maxk, maxk, nullptr, gp.knk + f2_a, maxk, scale, l.sinks,
+                                 gp.ws, gp.o + (size_t) f2_a * H * KL, s, (int) kv_fmt);
+                }
+                f2_a = f2_b = 0;
+            };
             // ... its attention over them
             auto attend = [&](int t0, int ts) {
                 // (the DFly2 drafter reads this layer's picks of the last accepted position: a token window's rows, a
@@ -10247,6 +10281,12 @@ struct Model::Impl {
                     if (wm_b != t0) flush_wmma();
                     if (wm_b == wm_a) wm_a = t0;
                     wm_b = t0 + ts;
+                    return;
+                }
+                if (T > W && !sparse_attn && !l.wrapped() && f2_on) {
+                    if (f2_b != t0) flush_fdot2();
+                    if (f2_b == f2_a) f2_a = t0;
+                    f2_b = t0 + ts;
                     return;
                 }
                 if (T > W && sparse_attn) {
@@ -10365,6 +10405,7 @@ struct Model::Impl {
                 for (int t0 = 0; t0 < T; t0 += ix_step) attend(t0, std::min(ix_step, T - t0));
                 flush_flash();
                 flush_wmma();
+                flush_fdot2();
                 part(gp, "attn: gathering kernel", T);
             } else if (T > W && (p0 + T - 1) / KP <= top && fl_dense &&
                        k::attn_flash(gp.qcat, T, H, KL, R, l.kv, 0, nullptr, 0, nullptr, gp.pos, 0, scale, l.sinks,
@@ -10410,6 +10451,7 @@ struct Model::Impl {
                 }
                 flush_flash();
                 flush_wmma();
+                flush_fdot2();
                 part(gp, "attn: gathering kernel", T);
             }
             if (sparse_stat && T > W && sparse_attn && p0 + T > dense_max)

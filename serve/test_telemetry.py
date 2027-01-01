@@ -568,6 +568,19 @@ class AmdSysfs(unittest.TestCase):
                 mock.patch.object(T, "_reader", side_effect=AssertionError("NVML for an AMD card")):
             t = T.Telemetry(gpu_index=0, amd=True, start=False)
             self.check(t, t.sample())
+
+    def test_hip_gpu_sensors_disabled(self):
+        """MAYA_GPU_SENSORS=0 skips SMU-mailbox sysfs reads (util/temp/power) while keeping VRAM & PCIe link."""
+        with mock.patch.dict(os.environ, {"MAYA_GPU_SENSORS": "0"}), \
+                mock.patch.object(T, "SYSFS", self.sysfs), \
+                mock.patch.object(T, "_reader", side_effect=AssertionError("NVML for an AMD card")):
+            t = T.Telemetry(gpu_index=0, amd=True, start=False)
+            s = t.sample()
+            self.assertEqual((s["gpu_mem_used"], s["gpu_mem_total"]), (4 << 30, 24 << 30))
+            self.assertIsNone(s.get("gpu_util"))
+            self.assertIsNone(s.get("gpu_temp"))
+            self.assertIsNone(s.get("gpu_power"))
+            self.assertIsNone(s.get("gpu_power_limit"))
             self.assertEqual(T.free_vram_mib(0, amd=True), 20 << 10)
             self.assertIsNone(T.free_vram_mib(1, amd=True))      # (no second GPU node)
 

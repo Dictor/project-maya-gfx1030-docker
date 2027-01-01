@@ -711,6 +711,16 @@ def _amdgpu_id_name(dev_dir, id_files=AMDGPU_IDS):
     return None
 
 
+def _gpu_sensors_enabled():
+    """Return False when MAYA_GPU_SENSORS is explicitly disabled (0/false/no/off).
+    Skips AMD SMU-mailbox sysfs reads (gpu_busy_percent, hwmon temp/power) to avoid Navi21 GFXOFF/SMU lockups
+    while keeping VRAM usage and PCIe link readings intact."""
+    v = os.environ.get("MAYA_GPU_SENSORS")
+    if v is None or not v.strip():
+        return True
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
 class _Amd:
     """An AMD card's readings from the amdgpu driver's sysfs files (Linux; no ROCm library needed), with _Nvml's
     interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total, plus GTT on an integrated APU whose
@@ -1049,12 +1059,13 @@ class _Amd:
                 mem_used, mem_total = vram_used, vram_total
         else:
             mem_used, mem_total = vram_used, vram_total
-        out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
+        sensors = _gpu_sensors_enabled()
+        out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")) if sensors else None,
                "mem_used": mem_used,
                "mem_total": mem_total}
         if self._integrated and vram_total is not None:
             out["vram_dedicated"] = vram_total
-        if self.hwmon:
+        if self.hwmon and sensors:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
             p = self._int(os.path.join(self.hwmon, "power1_average"))
